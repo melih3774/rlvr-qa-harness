@@ -1,4 +1,4 @@
-"""Adversarial quality-assurance toolkit for RLVR environments and rubric benchmarks."""
+"""Adversarial quality-assurance toolkit for RLVR environments and rubric-graded benchmarks."""
 
 from .rubric import (
     CriterionSpec,
@@ -12,5 +12,87 @@ from .rubric import (
     evaluate_callable_rubric,
     load_rubric_matrix_spec,
 )
+from .sandbox_probe import (
+    DEFAULT_CANDIDATE_MODULES,
+    HarnessAuditReport,
+    HarnessFinding,
+    HarnessVulnKind,
+    audit_grader_path,
+    audit_grader_source,
+    estimate_hash_oracle_crack_seconds,
+)
+from .shortcut import (
+    BitVecBuilder,
+    CdclResult,
+    CdclStatus,
+    Gf2LinearityReport,
+    MiniCDCL,
+    ShortcutBatteryReport,
+    ShortcutMethodResult,
+    ShortcutTarget,
+    probe_gf2_linearity,
+    run_shortcut_battery,
+)
+from .xlsx_audit import (
+    CellRecord,
+    CellValue,
+    InputPerturbation,
+    MutationOutcome,
+    RecalcBackend,
+    RecalcBackendUsed,
+    WorkbookAuditReport,
+    XlsxFinding,
+    XlsxIssueKind,
+    XlsxSecurityError,
+    audit_workbook,
+    build_minimal_xlsx,
+    load_xlsx_cells,
+    mutate_xlsx_inputs,
+)
 
 __version__ = "0.1.0"
+
+__all__ = [
+    "DEFAULT_CANDIDATE_MODULES",
+    "BitVecBuilder",
+    "CdclResult",
+    "CdclStatus",
+    "CellRecord",
+    "CellValue",
+    "CriterionSpec",
+    "FindingSeverity",
+    "Gf2LinearityReport",
+    "HarnessAuditReport",
+    "HarnessFinding",
+    "HarnessVulnKind",
+    "InputPerturbation",
+    "MiniCDCL",
+    "MutationOutcome",
+    "RecalcBackend",
+    "RecalcBackendUsed",
+    "RubricAuditReport",
+    "RubricFinding",
+    "RubricIssueKind",
+    "ShortcutBatteryReport",
+    "ShortcutMethodResult",
+    "ShortcutTarget",
+    "SlipCase",
+    "SlipScoreSummary",
+    "WorkbookAuditReport",
+    "XlsxFinding",
+    "XlsxIssueKind",
+    "XlsxSecurityError",
+    "__version__",
+    "audit_fault_matrix",
+    "audit_grader_path",
+    "audit_grader_source",
+    "audit_workbook",
+    "build_minimal_xlsx",
+    "estimate_hash_oracle_crack_seconds",
+    "evaluate_callable_rubric",
+    "load_rubric_matrix_spec",
+    "load_xlsx_cells",
+    "mutate_xlsx_inputs",
+    "probe_gf2_linearity",
+    "run_shortcut_battery",
+]

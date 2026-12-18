@@ -1,0 +1,257 @@
+"""Command-line interface for ``rlvr-qa`` rubric, workbook, grader, and SAT checks."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import NoReturn
+
+from . import __version__
+from .rubric import FindingSeverity, audit_fault_matrix, load_rubric_matrix_spec
+from .sandbox_probe import DEFAULT_CANDIDATE_MODULES, audit_grader_path
+from .shortcut import MiniCDCL
+from .xlsx_audit import RecalcBackend, audit_workbook
+
+EXIT_OK: int = 0
+EXIT_INPUT_ERROR: int = 1
+EXIT_QA_FAILED: int = 2
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entry point for the ``rlvr-qa`` CLI."""
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+    except SystemExit as exc:
+        return EXIT_OK if exc.code in (None, 0) else EXIT_INPUT_ERROR
+    except _CliArgumentError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_INPUT_ERROR
+
+    try:
+        if args.command == "rubric":
+            return _cmd_rubric(args)
+        if args.command == "xlsx":
+            return _cmd_xlsx(args)
+        if args.command == "grader":
+            return _cmd_grader(args)
+        if args.command == "cnf":
+            return _cmd_cnf(args)
+        raise _CliArgumentError(f"unknown subcommand: {args.command!r}")
+    except (
+        _CliArgumentError,
+        FileNotFoundError,
+        KeyError,
+        OSError,
+        SyntaxError,
+        TypeError,
+        ValueError,
+        json.JSONDecodeError,
+    ) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_INPUT_ERROR
+
+
+def _cmd_rubric(args: argparse.Namespace) -> int:
+    raw = json.loads(Path(args.matrix_json).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("rubric matrix JSON root must be an object")
+    criteria, golden, slip_verdicts, slips, noop = load_rubric_matrix_spec(raw)
+    report = audit_fault_matrix(
+        criteria,
+        golden,
+        slip_verdicts,
+        slips=slips,
+        noop_verdicts=noop,
+        max_noop_ratio=float(args.max_noop_ratio),
+        max_cascade_multiplier=float(args.max_cascade_multiplier),
+    )
+    gate_ok = _check_gate(
+        [f.severity for f in report.findings],
+        strict_warnings=bool(args.strict_warnings),
+    )
+    if args.as_json:
+        payload = report.to_dict()
+        payload["gate_passed"] = gate_ok
+        print(json.dumps(payload, indent=2))
+    else:
+        status = "PASS" if gate_ok else "FAIL"
+        print(
+            f"Rubric QA [{status}]: {report.criterion_count} criteria "
+            f"({report.total_weight:.2f} pts), {report.slip_count} slips, "
+            f"rank={report.matrix_rank}/{report.criterion_count}"
+        )
+        for f in report.findings:
+            print(f"  [{f.severity}] {f.kind} ({f.subject}): {f.message}")
+    return EXIT_OK if gate_ok else EXIT_QA_FAILED
+
+
+def _cmd_xlsx(args: argparse.Namespace) -> int:
+    backend_val: RecalcBackend = args.backend
+    report = audit_workbook(
+        args.workbook,
+        graded_outputs=tuple(args.outputs or ()),
+        mutable_inputs=tuple(args.inputs or ()),
+        backend=backend_val,
+        cache_tolerance=float(args.tolerance),
+        require_input_coupling=not bool(args.no_coupling_check),
+    )
+    gate_ok = _check_gate(
+        [f.severity for f in report.findings],
+        strict_warnings=bool(args.strict_warnings),
+    )
+    if args.as_json:
+        payload = report.to_dict()
+        payload["gate_passed"] = gate_ok
+        print(json.dumps(payload, indent=2))
+    else:
+        status = "PASS" if gate_ok else "FAIL"
+        print(
+            f"Workbook QA [{status}]: sheets={list(report.sheet_names)}, "
+            f"formulas={report.formula_cells}/{report.total_cells}, "
+            f"backend={report.recalc_backend_used}"
+        )
+        for f in report.findings:
+            print(f"  [{f.severity}] {f.kind} ({f.cell_ref}): {f.message}")
+    return EXIT_OK if gate_ok else EXIT_QA_FAILED
+
+
+def _cmd_grader(args: argparse.Namespace) -> int:
+    mods = tuple(args.candidate_modules) if args.candidate_modules else DEFAULT_CANDIDATE_MODULES
+    report = audit_grader_path(args.target, candidate_modules=mods)
+    gate_ok = _check_gate(
+        [f.severity for f in report.findings],
+        strict_warnings=bool(args.strict_warnings),
+    )
+    if args.as_json:
+        payload = report.to_dict()
+        payload["gate_passed"] = gate_ok
+        print(json.dumps(payload, indent=2))
+    else:
+        status = "PASS" if gate_ok else "FAIL"
+        print(
+            f"Grader Isolation QA [{status}]: scanned {report.files_scanned} file(s), "
+            f"findings={len(report.findings)}"
+        )
+        for f in report.findings:
+            print(f"  [{f.severity}] {f.kind} ({f.file}:{f.line}): {f.message}")
+    return EXIT_OK if gate_ok else EXIT_QA_FAILED
+
+
+def _cmd_cnf(args: argparse.Namespace) -> int:
+    text = Path(args.dimacs_path).read_text(encoding="utf-8")
+    solver = _parse_dimacs_cnf(text)
+    result = solver.solve(
+        max_conflicts=int(args.max_conflicts),
+        time_limit_s=float(args.time_limit),
+    )
+    if args.as_json:
+        print(json.dumps(result.to_dict(), indent=2))
+    else:
+        print(
+            f"CDCL [{result.status}]: conflicts={result.conflicts}, "
+            f"propagations={result.propagations}, elapsed={result.elapsed_s:.4f}s"
+        )
+    if args.fail_if_sat and result.status == "SAT":
+        return EXIT_QA_FAILED
+    return EXIT_OK
+
+
+class _CliArgumentError(Exception):
+    """Raised on CLI argument parsing errors so exit code 1 is used instead of 2."""
+
+
+class _CleanArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise _CliArgumentError(message)
+
+
+def _check_gate(severities: Sequence[FindingSeverity], *, strict_warnings: bool) -> bool:
+    if any(sev == "ERROR" for sev in severities):
+        return False
+    return not (strict_warnings and any(sev == "WARNING" for sev in severities))
+
+
+def _parse_dimacs_cnf(text: str) -> MiniCDCL:
+    num_vars = 0
+    clauses: list[list[int]] = []
+    cur: list[int] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("c", "%")):
+            continue
+        if line.startswith("p"):
+            parts = line.split()
+            if len(parts) < 4 or parts[1] != "cnf":
+                raise ValueError(f"invalid DIMACS header: {line!r}")
+            num_vars = int(parts[2])
+            continue
+        for tok in line.split():
+            lit = int(tok)
+            if lit == 0:
+                clauses.append(cur)
+                cur = []
+            else:
+                if abs(lit) > num_vars:
+                    num_vars = abs(lit)
+                cur.append(lit)
+    if cur:
+        clauses.append(cur)
+    solver = MiniCDCL(num_vars)
+    for _ in range(num_vars):
+        solver.new_var()
+    for cl in clauses:
+        solver.add_clause(cl)
+    return solver
+
+
+def _build_parser() -> _CleanArgumentParser:
+    parser = _CleanArgumentParser(
+        prog="rlvr-qa",
+        description="Quality-assurance and anti-shortcut checks for RLVR tasks and rubrics.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_rub = sub.add_parser("rubric", help="Audit a JSON rubric [slip x criterion] fault matrix.")
+    p_rub.add_argument("matrix_json", help="Path to rubric fault-matrix JSON file.")
+    p_rub.add_argument("--max-noop-ratio", type=float, default=0.20)
+    p_rub.add_argument("--max-cascade-multiplier", type=float, default=2.0)
+    p_rub.add_argument("--strict-warnings", action="store_true")
+    p_rub.add_argument("--json", dest="as_json", action="store_true")
+
+    p_xlsx = sub.add_parser("xlsx", help="Audit an OpenXML .xlsx workbook and formula graph.")
+    p_xlsx.add_argument("workbook", help="Path to .xlsx file.")
+    p_xlsx.add_argument("-o", "--output", dest="outputs", action="append", default=None)
+    p_xlsx.add_argument("-i", "--input", dest="inputs", action="append", default=None)
+    p_xlsx.add_argument(
+        "--backend",
+        choices=("auto", "builtin", "libreoffice"),
+        default="auto",
+    )
+    p_xlsx.add_argument("--tolerance", type=float, default=1e-6)
+    p_xlsx.add_argument("--no-coupling-check", action="store_true")
+    p_xlsx.add_argument("--strict-warnings", action="store_true")
+    p_xlsx.add_argument("--json", dest="as_json", action="store_true")
+
+    p_grd = sub.add_parser("grader", help="Scan Python grading scripts for isolation flaws.")
+    p_grd.add_argument("target", help="Path to grader .py file or test directory.")
+    p_grd.add_argument("-m", "--candidate-module", dest="candidate_modules", action="append")
+    p_grd.add_argument("--strict-warnings", action="store_true")
+    p_grd.add_argument("--json", dest="as_json", action="store_true")
+
+    p_cnf = sub.add_parser("cnf", help="Solve a DIMACS CNF instance with MiniCDCL.")
+    p_cnf.add_argument("dimacs_path", help="Path to DIMACS .cnf file.")
+    p_cnf.add_argument("--max-conflicts", type=int, default=20_000)
+    p_cnf.add_argument("--time-limit", type=float, default=2.0)
+    p_cnf.add_argument("--fail-if-sat", action="store_true")
+    p_cnf.add_argument("--json", dest="as_json", action="store_true")
+
+    return parser
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
