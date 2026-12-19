@@ -514,9 +514,9 @@ class _GraderAstAnalyzer:
                 severity="ERROR",
                 line=node.lineno,
                 message=(
-                    f"Unsalted fast digest ({matched_alg}) compared against a literal hash "
-                    f"oracle allows ~1M guesses/sec offline brute-force; use key-stretched "
-                    f"hashlib.pbkdf2_hmac or scrypt, or verify structure directly."
+                    f"Non-stretched fast digest ({matched_alg}) compared against a literal hash "
+                    f"oracle allows ~1M guesses/sec offline brute-force even with a static salt; "
+                    f"use hashlib.pbkdf2_hmac / scrypt or verify structural properties directly."
                 ),
                 details={"algorithm": matched_alg},
             )

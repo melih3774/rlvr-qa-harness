@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import math
+
 import pytest
 
 from rlvr_qa_harness.rubric import (
@@ -164,3 +167,29 @@ def test_evaluate_callable_rubric_and_validation_errors() -> None:
                 "slip_verdicts": {},
             }
         )
+
+
+def test_invalid_zero_and_infinite_weights_avoid_zero_division_and_nan_json() -> None:
+    criteria = [
+        CriterionSpec("c_zero", 0.0, "Zero-weight root criterion"),
+        CriterionSpec("c_inf", float("inf"), "Non-finite root criterion"),
+        CriterionSpec("c_valid", 4.0, "Positive downstream criterion"),
+    ]
+    golden = {"c_zero": True, "c_inf": True, "c_valid": True}
+    slips = [
+        SlipCase("zero_root_slip", root_criteria=("c_zero",)),
+        SlipCase("inf_root_slip", root_criteria=("c_inf",)),
+    ]
+    slip_verdicts = {
+        "zero_root_slip": {"c_zero": False, "c_inf": True, "c_valid": False},
+        "inf_root_slip": {"c_zero": True, "c_inf": False, "c_valid": False},
+    }
+
+    report = audit_fault_matrix(criteria, golden, slip_verdicts, slips=slips)
+    assert not report.passed
+    invalid_subjects = {f.subject for f in report.findings if f.kind == "INVALID_WEIGHT"}
+    assert invalid_subjects == {"c_zero", "c_inf"}
+    assert math.isfinite(report.total_weight)
+    assert math.isfinite(report.golden_score)
+    serialized = json.dumps(report.to_dict(), allow_nan=False)
+    assert '"INVALID_WEIGHT"' in serialized

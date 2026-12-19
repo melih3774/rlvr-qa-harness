@@ -235,20 +235,39 @@ def audit_workbook(
         if cell.formula is not None and cell.formula.strip():
             formula_cells_map[ref] = cell
             ast = _parse_formula_safe(cell.formula)
-            if ast is not None:
-                asts[ref] = ast
-                c_deps, c_funcs = _analyze_ast(
-                    ast,
-                    current_sheet=cell.sheet,
-                    sheet_lookup=sheet_lookup,
-                    populated_bounds=populated_bounds,
+            try:
+                if ast is not None:
+                    asts[ref] = ast
+                    c_deps, c_funcs = _analyze_ast(
+                        ast,
+                        current_sheet=cell.sheet,
+                        sheet_lookup=sheet_lookup,
+                        populated_bounds=populated_bounds,
+                    )
+                else:
+                    c_deps, c_funcs = _regex_fallback_dependencies(
+                        cell.formula,
+                        current_sheet=cell.sheet,
+                        sheet_lookup=sheet_lookup,
+                        populated_bounds=populated_bounds,
+                    )
+            except XlsxSecurityError as exc:
+                sec_finding = XlsxFinding(
+                    kind="SECURITY_ARCHIVE_ERROR",
+                    severity="ERROR",
+                    cell_ref=ref,
+                    message=str(exc),
+                    details={"error": str(exc)},
                 )
-            else:
-                c_deps, c_funcs = _regex_fallback_dependencies(
-                    cell.formula,
-                    current_sheet=cell.sheet,
-                    sheet_lookup=sheet_lookup,
-                    populated_bounds=populated_bounds,
+                return WorkbookAuditReport(
+                    sheet_names=sheet_names,
+                    total_cells=len(cells),
+                    formula_cells=len(formula_cells_map),
+                    graded_outputs=norm_outputs,
+                    mutable_inputs=norm_inputs,
+                    recalc_backend_used="none",
+                    mutation_outcomes=(),
+                    findings=(*findings, sec_finding),
                 )
             deps[ref] = c_deps
             called_funcs[ref] = c_funcs
@@ -856,7 +875,12 @@ def _validate_and_read_zip(path: Path, *, max_uncompressed_bytes: int) -> dict[s
     total_actual = 0
 
     with zipfile.ZipFile(path, "r") as zf:
-        for info in zf.infolist():
+        infolist = zf.infolist()
+        if len(infolist) > 4096:
+            raise XlsxSecurityError(
+                f"SECURITY_ARCHIVE_ERROR: archive entry count {len(infolist)} exceeds limit 4096"
+            )
+        for info in infolist:
             raw_name = info.filename
             if (
                 not raw_name
@@ -1805,6 +1829,12 @@ def _expand_range_refs(
     if span > _MAX_RANGE_EXPANSION:
         max_r = min(max_r, max(min_r, max_pop_row))
         max_c = min(max_c, max(min_c, max_pop_col))
+        clamped_span = (max_r - min_r + 1) * (max_c - min_c + 1)
+        if clamped_span > _MAX_RANGE_EXPANSION:
+            raise XlsxSecurityError(
+                f"SECURITY_ARCHIVE_ERROR: formula range span {clamped_span} exceeds "
+                f"{_MAX_RANGE_EXPANSION} cells"
+            )
 
     refs: list[str] = []
     for r_idx in range(min_r, max_r + 1):
@@ -1900,34 +1930,41 @@ def _regex_fallback_dependencies(
 def _find_dependency_cycles(deps: Mapping[str, set[str]]) -> list[tuple[str, ...]]:
     all_nodes = sorted(set(deps.keys()) | {d for dset in deps.values() for d in dset})
     color: dict[str, int] = dict.fromkeys(all_nodes, 0)
-    stack: list[str] = []
-    stack_pos: dict[str, int] = {}
+    path: list[str] = []
+    path_pos: dict[str, int] = {}
     seen_canonical: set[tuple[str, ...]] = set()
     cycles: list[tuple[str, ...]] = []
 
-    def _dfs(node: str) -> None:
-        color[node] = 1
-        stack_pos[node] = len(stack)
-        stack.append(node)
-        for nxt in sorted(deps.get(node, ())):
-            nxt_state = color.get(nxt, 0)
-            if nxt_state == 0:
-                _dfs(nxt)
-            elif nxt_state == 1:
-                idx = stack_pos[nxt]
-                ring = stack[idx:]
-                min_pos = min(range(len(ring)), key=lambda i: ring[i])
-                rotated = tuple(ring[min_pos:] + ring[:min_pos])
-                if rotated not in seen_canonical:
-                    seen_canonical.add(rotated)
-                    cycles.append((*rotated, rotated[0]))
-        stack.pop()
-        stack_pos.pop(node, None)
-        color[node] = 2
-
     for start in all_nodes:
-        if color[start] == 0:
-            _dfs(start)
+        if color[start] != 0:
+            continue
+        color[start] = 1
+        path_pos[start] = 0
+        path.append(start)
+        frames: list[tuple[str, list[str], int]] = [(start, sorted(deps.get(start, ())), 0)]
+        while frames:
+            node, neighbors, idx = frames[-1]
+            if idx < len(neighbors):
+                frames[-1] = (node, neighbors, idx + 1)
+                nxt = neighbors[idx]
+                nxt_state = color.get(nxt, 0)
+                if nxt_state == 0:
+                    color[nxt] = 1
+                    path_pos[nxt] = len(path)
+                    path.append(nxt)
+                    frames.append((nxt, sorted(deps.get(nxt, ())), 0))
+                elif nxt_state == 1:
+                    ring = path[path_pos[nxt] :]
+                    min_pos = min(range(len(ring)), key=lambda i: ring[i])
+                    rotated = tuple(ring[min_pos:] + ring[:min_pos])
+                    if rotated not in seen_canonical:
+                        seen_canonical.add(rotated)
+                        cycles.append((*rotated, rotated[0]))
+            else:
+                frames.pop()
+                path.pop()
+                path_pos.pop(node, None)
+                color[node] = 2
     return cycles
 
 
@@ -1968,16 +2005,26 @@ def _topological_order(
     visited: set[str] = set()
     order: list[str] = []
 
-    def _visit(node: str) -> None:
-        if node in visited or node not in formula_set:
-            return
-        visited.add(node)
-        for dep in sorted(deps.get(node, ())):
-            _visit(dep)
-        order.append(node)
-
-    for ref in sorted(formula_set):
-        _visit(ref)
+    for root in sorted(formula_set):
+        if root in visited:
+            continue
+        visited.add(root)
+        frames: list[tuple[str, list[str], int]] = [
+            (root, [d for d in sorted(deps.get(root, ())) if d in formula_set], 0)
+        ]
+        while frames:
+            node, children, idx = frames[-1]
+            if idx < len(children):
+                frames[-1] = (node, children, idx + 1)
+                child = children[idx]
+                if child not in visited:
+                    visited.add(child)
+                    frames.append(
+                        (child, [d for d in sorted(deps.get(child, ())) if d in formula_set], 0)
+                    )
+            else:
+                frames.pop()
+                order.append(node)
     return order
 
 

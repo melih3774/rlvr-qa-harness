@@ -212,7 +212,7 @@ def audit_fault_matrix(
                     severity="ERROR",
                     subject=c.id,
                     message=f"Criterion {c.id!r} has non-positive or non-finite weight {c.weight}.",
-                    details={"weight": c.weight},
+                    details={"weight": c.weight if math.isfinite(c.weight) else str(c.weight)},
                 )
             )
         else:
@@ -232,7 +232,7 @@ def audit_fault_matrix(
         if c.id not in golden_verdicts:
             raise KeyError(f"golden_verdicts missing criterion {c.id!r}")
         if _req_bool(golden_verdicts[c.id], f"golden_verdicts[{c.id}]"):
-            if c.weight > 0:
+            if math.isfinite(c.weight) and c.weight > 0.0:
                 golden_score += c.weight
         else:
             golden_failed.append(c.id)
@@ -260,7 +260,7 @@ def audit_fault_matrix(
             if c.id not in noop_verdicts:
                 raise KeyError(f"noop_verdicts missing criterion {c.id!r}")
             if _req_bool(noop_verdicts[c.id], f"noop_verdicts[{c.id}]"):
-                if c.weight > 0:
+                if math.isfinite(c.weight) and c.weight > 0.0:
                     noop_acc += c.weight
                 noop_passed.append(c.id)
         noop_score = noop_acc
@@ -323,7 +323,7 @@ def audit_fault_matrix(
                 raise KeyError(f"slip_verdicts[{sid!r}] missing criterion {c.id!r}")
             passed_c = _req_bool(verdict_map[c.id], f"slip_verdicts[{sid}][{c.id}]")
             if passed_c:
-                if c.weight > 0:
+                if math.isfinite(c.weight) and c.weight > 0.0:
                     earned += c.weight
                 row.append(0)
             else:
@@ -379,9 +379,17 @@ def audit_fault_matrix(
                     )
                 )
             elif sc_meta.root_criteria:
-                root_weight = sum(crit_by_id[rc].weight for rc in sc_meta.root_criteria)
+                root_weight = sum(
+                    crit_by_id[rc].weight
+                    for rc in sc_meta.root_criteria
+                    if math.isfinite(crit_by_id[rc].weight) and crit_by_id[rc].weight > 0.0
+                )
                 unscoped = [cid for cid in failing if cid not in sc_meta.root_criteria]
-                if unscoped and loss > max_cascade_multiplier * root_weight + 1e-9:
+                if (
+                    root_weight > 0.0
+                    and unscoped
+                    and loss > max_cascade_multiplier * root_weight + 1e-9
+                ):
                     findings.append(
                         RubricFinding(
                             kind="CASCADE_DOUBLE_CHARGE",
@@ -478,7 +486,7 @@ def audit_fault_matrix(
                             f"Criterion {c.id!r} passed across the golden reference and all "
                             f"{len(ordered_slip_ids)} slip cases."
                         ),
-                        details={"weight": c.weight},
+                        details={"weight": c.weight if math.isfinite(c.weight) else str(c.weight)},
                     )
                 )
 

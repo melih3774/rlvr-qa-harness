@@ -155,7 +155,9 @@ def _cmd_cnf(args: argparse.Namespace) -> int:
             f"CDCL [{result.status}]: conflicts={result.conflicts}, "
             f"propagations={result.propagations}, elapsed={result.elapsed_s:.4f}s"
         )
-    if args.fail_if_sat and result.status == "SAT":
+    if args.fail_if_sat and result.status in ("SAT", "BUDGET_EXCEEDED"):
+        return EXIT_QA_FAILED
+    if args.fail_on_budget and result.status == "BUDGET_EXCEEDED":
         return EXIT_QA_FAILED
     return EXIT_OK
 
@@ -176,7 +178,9 @@ def _check_gate(severities: Sequence[FindingSeverity], *, strict_warnings: bool)
 
 
 def _parse_dimacs_cnf(text: str) -> MiniCDCL:
-    num_vars = 0
+    header_seen = False
+    declared_vars = 0
+    declared_clauses = 0
     clauses: list[list[int]] = []
     cur: list[int] = []
     for raw_line in text.splitlines():
@@ -184,25 +188,37 @@ def _parse_dimacs_cnf(text: str) -> MiniCDCL:
         if not line or line.startswith(("c", "%")):
             continue
         if line.startswith("p"):
+            if header_seen:
+                raise ValueError("duplicate DIMACS header line")
             parts = line.split()
-            if len(parts) < 4 or parts[1] != "cnf":
+            if len(parts) != 4 or parts[1] != "cnf":
                 raise ValueError(f"invalid DIMACS header: {line!r}")
-            num_vars = int(parts[2])
+            declared_vars = int(parts[2])
+            declared_clauses = int(parts[3])
+            if declared_vars < 0 or declared_clauses < 0:
+                raise ValueError("DIMACS variable and clause counts must be non-negative")
+            header_seen = True
             continue
+        if not header_seen:
+            raise ValueError("DIMACS clauses appeared before 'p cnf <vars> <clauses>' header")
         for tok in line.split():
             lit = int(tok)
             if lit == 0:
                 clauses.append(cur)
                 cur = []
             else:
-                if abs(lit) > num_vars:
-                    num_vars = abs(lit)
+                if abs(lit) > declared_vars:
+                    raise ValueError(
+                        f"DIMACS literal {lit} exceeds declared variable count {declared_vars}"
+                    )
                 cur.append(lit)
+    if not header_seen:
+        raise ValueError("missing DIMACS 'p cnf <vars> <clauses>' header")
     if cur:
-        clauses.append(cur)
-    solver = MiniCDCL(num_vars)
-    for _ in range(num_vars):
-        solver.new_var()
+        raise ValueError("unterminated final DIMACS clause (missing trailing 0)")
+    if len(clauses) != declared_clauses:
+        raise ValueError(f"DIMACS declared {declared_clauses} clauses, parsed {len(clauses)}")
+    solver = MiniCDCL(declared_vars)
     for cl in clauses:
         solver.add_clause(cl)
     return solver
@@ -248,6 +264,7 @@ def _build_parser() -> _CleanArgumentParser:
     p_cnf.add_argument("--max-conflicts", type=int, default=20_000)
     p_cnf.add_argument("--time-limit", type=float, default=2.0)
     p_cnf.add_argument("--fail-if-sat", action="store_true")
+    p_cnf.add_argument("--fail-on-budget", action="store_true")
     p_cnf.add_argument("--json", dest="as_json", action="store_true")
 
     return parser

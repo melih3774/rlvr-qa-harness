@@ -387,3 +387,44 @@ def test_mutate_xlsx_inputs_and_shared_formula_expansion(tmp_path: Path) -> None
     )
     assert shared_report.passed is True
     assert shared_report.findings == ()
+
+
+def test_far_corner_range_expansion_dos_caught_cleanly(tmp_path: Path) -> None:
+    wb_path = build_minimal_xlsx(
+        tmp_path / "far_corner_range.xlsx",
+        {
+            "Sheet1": {
+                "A1": (1.0, None),
+                "XFD1048576": (2.0, None),
+                "B1": (3.0, "SUM(A1:XFD1048576)"),
+            }
+        },
+    )
+    report = audit_workbook(
+        wb_path,
+        graded_outputs=("Sheet1!B1",),
+        backend="builtin",
+    )
+    assert report.passed is False
+    assert [f.kind for f in report.findings] == ["SECURITY_ARCHIVE_ERROR"]
+
+
+def test_deep_1500_cell_formula_chain_traverses_iteratively(tmp_path: Path) -> None:
+    chain_cells: dict[str, tuple[float | int | str | bool | None, str | None]] = {"A1": (1.0, None)}
+    for row in range(2, 1501):
+        chain_cells[f"A{row}"] = (float(row), f"A{row - 1} + 1")
+
+    wb_path = build_minimal_xlsx(
+        tmp_path / "deep_chain_1500.xlsx",
+        {"Sheet1": chain_cells},
+    )
+    report = audit_workbook(
+        wb_path,
+        graded_outputs=("Sheet1!A1500",),
+        mutable_inputs=("Sheet1!A1",),
+        backend="builtin",
+    )
+    assert report.passed is True
+    assert report.findings == ()
+    assert report.formula_cells == 1499
+    assert report.mutation_outcomes[0].changed_outputs == ("Sheet1!A1500",)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -220,6 +221,50 @@ def test_mini_cdcl_pigeonhole_and_3sat_soundness() -> None:
     for cl in unsat_cube:
         s_cube.add_clause(cl)
     assert s_cube.solve().status == "UNSAT"
+
+
+def test_mini_cdcl_differential_50_random_3sat_against_truth_table() -> None:
+    rng = random.Random(20261219)
+    ratios = (2.5, 3.8, 4.26, 4.8, 6.0)
+
+    def has_satisfying_assignment(num_vars: int, clauses: Sequence[Sequence[int]]) -> bool:
+        for mask in range(1 << num_vars):
+            all_ok = True
+            for cl in clauses:
+                clause_ok = False
+                for lit in cl:
+                    bit = bool((mask >> (abs(lit) - 1)) & 1)
+                    if (lit > 0 and bit) or (lit < 0 and not bit):
+                        clause_ok = True
+                        break
+                if not clause_ok:
+                    all_ok = False
+                    break
+            if all_ok:
+                return True
+        return False
+
+    for idx in range(50):
+        num_vars = 6 + (idx % 3)
+        ratio = ratios[idx % len(ratios)]
+        num_clauses = round(num_vars * ratio)
+        clauses: list[list[int]] = []
+        for _ in range(num_clauses):
+            vars_chosen = rng.sample(range(1, num_vars + 1), 3)
+            clauses.append([v if rng.getrandbits(1) else -v for v in vars_chosen])
+
+        expected_sat = has_satisfying_assignment(num_vars, clauses)
+        solver = MiniCDCL(num_vars)
+        for cl in clauses:
+            solver.add_clause(cl)
+        res = solver.solve(max_conflicts=10_000, time_limit_s=1.0)
+        if expected_sat:
+            assert res.status == "SAT"
+            assert res.model is not None
+            assert _verify_dimacs_model(clauses, res.model)
+        else:
+            assert res.status == "UNSAT"
+            assert res.model is None
 
 
 def test_bitvec_builder_inverts_16bit_arx_mixer() -> None:

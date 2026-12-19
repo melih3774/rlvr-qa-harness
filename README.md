@@ -16,13 +16,13 @@ silently when the grading harness itself contains structural shortcuts or scorin
    `memo`) fail to trip when only one deliverable is edited.
 2. **Dead spreadsheet formulas (`xlsx_audit`)**: Graded `.xlsx` output cells hold hardcoded
    constants that match the static answer key, cache stale `<v>` values out of sync with `<f>`
-   formulas, call volatile functions (`RAND`, `TODAY`, `INDIRECT`), or sit behind dead `IF`
-   branches that never react when upstream inputs change.
+   formulas, call volatile functions (`RAND`, `TODAY`, `INDIRECT`), or remain invariant across
+   single-input perturbation sweeps.
 3. **Grader isolation & answer-oracle leaks (`sandbox_probe`)**: Python test harnesses import
    candidate code in-process (exposing caller stack frames and `time` monkeypatching), compare
-   discrete answers against unsalted `sha256` digests inside a readable test file (~1.2M
-   candidates/s brute-forceable in-sandbox), lack parent `timeout=` guards, or read verdicts over
-   spoofable `stdout` pipes.
+   discrete answers against non-stretched `sha256` digests inside a readable test file (~1.2M
+   candidates/s brute-forceable in-sandbox even with a static salt), lack parent `timeout=`
+   guards, or read verdicts over spoofable `stdout` pipes.
 4. **Algebraic & SAT shortcut collapse (`shortcut`)**: Candidate bit-vector, mixer, or constraint
    tasks intended to test domain algorithms collapse in seconds when an agent writes an
    in-sandbox $\mathbb{F}_2$ Gaussian elimination script or a 200-line watched-literal CDCL SAT
@@ -46,8 +46,8 @@ silently when the grading harness itself contains structural shortcuts or scorin
   `STDOUT_VERDICT_CHANNEL`, `UNSEEDED_RANDOMNESS`, and `MUTABLE_GLOBAL_TEST_DATA`.
 - `rlvr_qa_harness.shortcut`: Self-contained two-watched-literal 1-UIP CDCL SAT solver
   (`MiniCDCL` with recursive conflict-clause minimization, VSIDS heap, phase saving, and Luby
-  restarts), Tseitin bit-vector circuit compiler (`BitVecBuilder`), BLR + RREF $\mathbb{F}_2$
-  linearity / preimage solver (`probe_gf2_linearity`), and `run_shortcut_battery`.
+  restarts), Tseitin bit-vector circuit compiler (`BitVecBuilder`), basis + sampled BLR/RREF
+  $\mathbb{F}_2$ linearity / preimage probe (`probe_gf2_linearity`), and `run_shortcut_battery`.
 
 ## Installation
 
@@ -141,9 +141,9 @@ rlvr-qa cnf instance.cnf --max-conflicts 50000 --time-limit 5.0 --json
 
 | Exit Code | Meaning |
 | ---: | :--- |
-| `0` | Audit passed (or CNF solved without `--fail-if-sat` trigger). |
-| `1` | Invalid CLI flag, missing file, or malformed JSON / DIMACS input. |
-| `2` | One or more `ERROR` findings detected (or `WARNING` under `--strict-warnings`). |
+| `0` | Audit passed (or CNF run completed without `--fail-if-sat` / `--fail-on-budget` failure). |
+| `1` | Invalid CLI flag, missing file, or malformed JSON / strict DIMACS input. |
+| `2` | `ERROR` finding detected (`WARNING` under `--strict-warnings`), or CNF gate failed. |
 
 ## Limitations
 
