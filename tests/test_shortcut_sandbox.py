@@ -176,6 +176,64 @@ def grade() -> None:
     assert stretched_s == pytest.approx(1_000_000.0)
 
 
+def test_symlink_artifact_ducktype_eq_and_inner_timeout_overflow(tmp_path: Path) -> None:
+    vuln_src = """
+import subprocess
+from pathlib import Path
+from solution import solve
+
+
+def test_checks() -> None:
+    res = solve(12)
+    assert res == 144
+
+    art = Path("/app/output") / "flag.txt"
+    text = art.read_text()
+    assert len(text) > 0
+
+    subprocess.run(["python3", "oracle.py"], timeout=600, check=True)
+"""
+    task_dir = tmp_path / "sample_task"
+    tests_dir = task_dir / "tests"
+    tests_dir.mkdir(parents=True)
+    (task_dir / "task.toml").write_text(
+        "[verifier]\ntimeout_sec = 180.0\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_state.py").write_text(vuln_src, encoding="utf-8")
+
+    report = audit_grader_path(task_dir)
+    kinds = {f.kind for f in report.findings}
+    assert "IN_PROCESS_SOLVER_IMPORT" in kinds
+    assert "DUCKTYPE_EQUALITY_ORACLE" in kinds
+    assert "UNGUARDED_ARTIFACT_SYMLINK" in kinds
+    assert "INNER_TIMEOUT_OVERFLOW" in kinds
+    assert report.passed is False
+
+    guarded_src = """
+import os
+import subprocess
+from pathlib import Path
+from solution import solve
+
+
+def test_guarded() -> None:
+    fd = os.open("/app/output", os.O_RDONLY | os.O_NOFOLLOW)
+    os.close(fd)
+    res = solve(12)
+    assert type(res) is int and res == 144
+    art = Path("/app/output/flag.txt")
+    assert not art.is_symlink()
+    _ = art.read_text()
+    subprocess.run(["python3", "oracle.py"], timeout=60, check=True)
+"""
+    guarded_findings = audit_grader_source(guarded_src, outer_timeout_s=180.0)
+    guarded_kinds = {f.kind for f in guarded_findings}
+    assert "DUCKTYPE_EQUALITY_ORACLE" not in guarded_kinds
+    assert "UNGUARDED_ARTIFACT_SYMLINK" not in guarded_kinds
+    assert "INNER_TIMEOUT_OVERFLOW" not in guarded_kinds
+
+
 def test_mini_cdcl_pigeonhole_and_3sat_soundness() -> None:
     # PHP(3, 3) is satisfiable (bijection of 3 pigeons into 3 holes)
     php33 = _pigeonhole_clauses(3, 3)

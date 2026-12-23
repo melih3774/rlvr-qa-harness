@@ -42,8 +42,10 @@ silently when the grading harness itself contains structural shortcuts or scorin
   for live input-perturbation sweeps.
 - `rlvr_qa_harness.sandbox_probe`: Two-pass Python `ast` scanner (`audit_grader_source`,
   `audit_grader_path`, `estimate_hash_oracle_crack_seconds`) flagging
-  `IN_PROCESS_SOLVER_IMPORT`, `WEAK_HASH_ANSWER_ORACLE`, `CHILD_CLOCK_TRUST`,
-  `STDOUT_VERDICT_CHANNEL`, `UNSEEDED_RANDOMNESS`, and `MUTABLE_GLOBAL_TEST_DATA`.
+  `IN_PROCESS_SOLVER_IMPORT`, `DUCKTYPE_EQUALITY_ORACLE`, `WEAK_HASH_ANSWER_ORACLE`,
+  `CHILD_CLOCK_TRUST`, `INNER_TIMEOUT_OVERFLOW` (with automatic `task.toml`
+  `[verifier].timeout_sec` discovery), `UNGUARDED_ARTIFACT_SYMLINK`, `STDOUT_VERDICT_CHANNEL`,
+  `UNSEEDED_RANDOMNESS`, and `MUTABLE_GLOBAL_TEST_DATA`.
 - `rlvr_qa_harness.shortcut`: Self-contained two-watched-literal 1-UIP CDCL SAT solver
   (`MiniCDCL` with recursive conflict-clause minimization, VSIDS heap, phase saving, and Luby
   restarts), Tseitin bit-vector circuit compiler (`BitVecBuilder`), basis + sampled BLR/RREF

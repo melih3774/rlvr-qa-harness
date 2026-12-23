@@ -108,6 +108,14 @@ def test_cli_grader_and_cnf_and_input_errors(
     assert "IN_PROCESS_SOLVER_IMPORT" in out
     assert "WEAK_HASH_ANSWER_ORACLE" in out
 
+    timeout_py = tmp_path / "test_timeout.py"
+    timeout_py.write_text(
+        "import subprocess\ndef test_t():\n    subprocess.run(['true'], timeout=300)\n",
+        encoding="utf-8",
+    )
+    assert main(["grader", str(timeout_py), "--outer-timeout", "180"]) == EXIT_QA_FAILED
+    assert "INNER_TIMEOUT_OVERFLOW" in capsys.readouterr().out
+
     cnf_path = tmp_path / "sat.cnf"
     cnf_path.write_text("p cnf 2 2\n1 2 0\n-1 2 0\n", encoding="utf-8")
     assert main(["cnf", str(cnf_path), "--json"]) == EXIT_OK

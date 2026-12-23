@@ -121,7 +121,8 @@ def _cmd_xlsx(args: argparse.Namespace) -> int:
 
 def _cmd_grader(args: argparse.Namespace) -> int:
     mods = tuple(args.candidate_modules) if args.candidate_modules else DEFAULT_CANDIDATE_MODULES
-    report = audit_grader_path(args.target, candidate_modules=mods)
+    outer_t = float(args.outer_timeout) if args.outer_timeout is not None else None
+    report = audit_grader_path(args.target, candidate_modules=mods, outer_timeout_s=outer_t)
     gate_ok = _check_gate(
         [f.severity for f in report.findings],
         strict_warnings=bool(args.strict_warnings),
@@ -256,6 +257,12 @@ def _build_parser() -> _CleanArgumentParser:
     p_grd = sub.add_parser("grader", help="Scan Python grading scripts for isolation flaws.")
     p_grd.add_argument("target", help="Path to grader .py file or test directory.")
     p_grd.add_argument("-m", "--candidate-module", dest="candidate_modules", action="append")
+    p_grd.add_argument(
+        "--outer-timeout",
+        type=float,
+        default=None,
+        help="Outer container/supervisor verifier timeout in seconds.",
+    )
     p_grd.add_argument("--strict-warnings", action="store_true")
     p_grd.add_argument("--json", dest="as_json", action="store_true")
 
