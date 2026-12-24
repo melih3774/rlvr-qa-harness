@@ -1,155 +1,110 @@
 # rlvr-qa-harness
 
-**Does a passing score require solving the task?** `rlvr-qa` checks RLVR grading
-harnesses, weighted rubrics, OpenXML `.xlsx` workbooks, and discrete bit-vector
-puzzles before model evaluation. It scans Python test suites for container and
-equality-oracle leaks, computes exact rational rank and cascade loss across
-`[slip x criterion]` fault matrices, perturbs spreadsheet inputs against cached
-formula outputs, and probes candidate puzzles with built-in GF(2) and 1-UIP CDCL
-solvers. The package uses only the Python 3.11+ standard library.
+`rlvr-qa` tests the grader before you run a model evaluation. Introduce one
+mistake at a time and see which checks catch it and how many points it costs.
 
-## A ten-point rubric with rank three
+## Six points off for a tax error, none for a stale memo
 
-Suppose an evaluation task grades a financial model (`workbook`) and a written
-summary (`memo`) across five two-point criteria. The reference solution scores
-`10.0 / 10.0` and an untouched workspace scores `0.0 / 10.0`. Both endpoint checks
-pass.
+The [billing rubric](examples/billing_rubric.json) gives two points each for
+parsing quantities, calculating tax, computing the total and margin, and reporting
+the total in a memo. The reference earns 10/10. An empty submission earns 0/10.
 
-![Four single-fault slips against five two-point criteria. Slip s2_tax fails three columns for 6.0 points, c3_total and c4_margin share identical failure columns, and c5_memo never trips.](docs/fault_matrix.svg)
+Now change one thing at a time. Each row below is one such change (a *slip*).
+A **FAIL** means the criterion deducted its two points.
 
-Rows are single-fault perturbations (`slips`) and columns are graded criteria.
-Testing one bug at a time exposes three structural defects hidden by the endpoint
-scores:
+![The tax slip loses six points across tax, total and margin. Rounding loses four. A stale memo still earns full credit.](docs/fault_matrix.svg)
 
-1. **`s2_tax` loses `6.0` points on a `2.0`-point bug (`3.0x` cascade).** Criteria
-   `c3_total` and `c4_margin` check hardcoded final numbers instead of grading
-   follow-through arithmetic from `c2_tax`.
-2. **`c3_total` and `c4_margin` carry identical failure vectors.** Together with the
-   unexercised `c5_memo` column, the $4 \times 5$ failure matrix has rational rank
-   **`3 / 5`**.
-3. **`s4_memo_stale` mutates `memo` and loses `0.0` points.** `c5_memo` never trips,
-   leaving the written deliverable decoupled from the score.
+A single tax error trips three checks. If the invoice uses the wrong tax but
+adds it correctly, should it also lose points for arithmetic? In the last row,
+the memo still earns full credit even though it quotes the wrong total.
 
-Run the [five-criterion fixture](examples/billing_rubric.json) from a checkout in a
-Python 3.11+ virtual environment.
+### Reproduce the score
+
+From a checkout, install into a Python 3.11+ virtual environment. The package has
+no third-party runtime dependencies.
 
 ```sh
 python -m pip install .
 rlvr-qa rubric examples/billing_rubric.json
 ```
 
-The command exits with **code 2**.
+The fixture contains **recorded verdicts**. The CLI reads those verdicts and
+reports a failed audit (exit code `2`).
 
 ```text
 Rubric QA [FAIL]: 5 criteria (10.00 pts), 4 slips, rank=3/5
-  [ERROR] CASCADE_DOUBLE_CHARGE (s2_tax): Slip 's2_tax' targeting ['c2_tax'] (2.00 pts) cascaded into ['c3_total', 'c4_margin'] for 6.00 pts (3.00x > 2.00x).
-  [ERROR] BLIND_SPOT (s4_memo_stale): Slip 's4_memo_stale' lost 0 points; rubric failed to detect the fault.
-  [WARNING] DEAD_CRITERION (c5_memo): Criterion 'c5_memo' passed across the golden reference and all 4 slip cases.
-  [WARNING] DUPLICATE_CRITERION (c3_total,c4_margin): Criteria 'c3_total' and 'c4_margin' have identical failure signatures across ['s2_tax', 's3_rounding'] without an explicit depends_on link.
 ```
 
-Decoupling `c3_total` and `c4_margin` onto intermediate formulas and binding
-`c5_memo` to the headline figure restores an identity fault matrix (`rank=5/5`,
-`1.0x` loss per slip, exit `0`).
+| Finding | What to review |
+| --- | --- |
+| `CASCADE_DOUBLE_CHARGE` | The tax slip loses 3× its weight, above the default 2× limit. |
+| `BLIND_SPOT` | Changing the memo alone costs zero points. |
+| `DEAD_CRITERION` | No slip in this sample fails the memo check. |
+| `DUPLICATE_CRITERION` | Total and margin fail on exactly the same two slips. |
 
-### When the verifier trusts `==` and `/app/output`
+The matrix has rank three over the rationals. Four slips could never establish
+five independent columns. Add a margin-only mistake, then check each calculation
+against the values the submission actually used.
+[The executable walkthrough](docs/walkthrough.md) does this with Python
+predicates and checks that each mistake now costs two points.
 
-Binary code graders fail in a different place: at the boundary between the candidate
-workspace and the test runner. Scan the [verifier fixture](examples/leaky_verifier)
-with `rlvr-qa grader`.
+## Choose a check
+
+| You have | Start with | What you get |
+| --- | --- | --- |
+| Weighted criteria and sample submissions | [`rubric`](src/rlvr_qa_harness/rubric.py) | Per-slip losses, failure patterns and exact matrix rank. Use `evaluate_callable_rubric` to run your own predicates. |
+| A Python verifier | [`grader`](src/rlvr_qa_harness/sandbox_probe.py) | File and line numbers for nine static rules. The scanner parses source without importing it. |
+| An Excel workbook | [`xlsx`](src/rlvr_qa_harness/xlsx_audit.py) | Formula dependencies, cache discrepancies and the outputs that change when inputs move. |
+| A constraint problem | [`cnf`](src/rlvr_qa_harness/shortcut.py) | SAT, UNSAT or a budget limit for DIMACS input. The Python API also probes small functions for shortcuts. |
+
+### Read a verifier report
 
 ```sh
 rlvr-qa grader examples/leaky_verifier
 ```
 
-The command reads `timeout_sec = 180.0` from [`task.toml`](examples/leaky_verifier/task.toml),
-parses [`tests/test_outputs.py`](examples/leaky_verifier/tests/test_outputs.py)
-without importing it, and exits with **code 2**.
+The [example verifier](examples/leaky_verifier/tests/test_outputs.py) imports
+the submission on line 9 and compares its return value with `144` on line 14.
+That makes the comparison depend on the submitted object's equality method.
+Line 17 reads an artifact through a path that may follow a symlink. Line 21
+gives a child 600 seconds inside a [180-second verifier budget](examples/leaky_verifier/task.toml).
 
-```text
-Grader Isolation QA [FAIL]: scanned 1 file(s), findings=4
-  [ERROR] IN_PROCESS_SOLVER_IMPORT (tests/test_outputs.py:9): Direct in-process from-import of candidate module 'solution' (solve) exposes grader frames and globals; execute candidate code inside an isolated subprocess.
-  [WARNING] DUCKTYPE_EQUALITY_ORACLE (tests/test_outputs.py:14): In-process equality check (==) on candidate return value without type() or isinstance() enforcement can be bypassed by a custom __eq__ object returning True.
-  [WARNING] UNGUARDED_ARTIFACT_SYMLINK (tests/test_outputs.py:17): Verifier reads agent artifact path '/app/output/summary.json' without O_NOFOLLOW or is_symlink() validation; symlinks inside submitted directories can leak /tests secrets or redirect verifier reads.
-  [ERROR] INNER_TIMEOUT_OVERFLOW (tests/test_outputs.py:21): subprocess.run(timeout=600) meets or exceeds outer verifier timeout (180s); the container supervisor will SIGKILL the verifier before it can record a 0 reward.
-```
+These four findings produce exit code `2`. Treat a clean scan as a starting
+point for review. For example, the scanner recognizes some guards anywhere in
+a file and cannot tell whether each guard protects the relevant read.
 
-Each finding corresponds to a concrete reward-hacking or harness failure:
-
-- Without `type(res) is int` (or JSON serialization across a process boundary),
-  Python dispatches `solve(12) == 144` to `res.__eq__(144)`. An object whose `__eq__`
-  returns `True` passes every value assertion.
-- When a separate verifier container mounts a candidate artifact directory such as
-  `/app/output`, calling `Path.read_text()` directly follows symlinks created inside
-  the workspace (for example, `/app/output/summary.json -> /tests/expected.json`).
-  Opening directory descriptors with `os.O_NOFOLLOW` closes that path.
-- An inner `timeout=600` inside a `180.0 s` verifier budget never produces a clean
-  `0` reward on an infinite loop; the outer supervisor kills the verifier container
-  first and marks the trial as an infrastructure error.
-
-## What each check inspects
-
-[**Walk through all four modules**](docs/walkthrough.md) in a single `doctest`
-session: repair the rank-deficient rubric, harden the verifier AST, catch a dead
-spreadsheet formula under input perturbation, and test which bit-vector puzzles
-collapse to GF(2) linear algebra or 1-UIP CDCL bit-blasting.
-
-| Module | Input | Failure modes caught |
-| --- | --- | --- |
-| [`rubric.py`](src/rlvr_qa_harness/rubric.py) | `[slip x criterion]` verdicts or predicate callables | `GOLDEN_FAIL`, `NOOP_INFLATION`, `BLIND_SPOT`, `DEAD_CRITERION`, `DUPLICATE_CRITERION`, `IMPLIED_CRITERION`, `CASCADE_DOUBLE_CHARGE`, `ARTIFACT_DESYNC`, `INVALID_WEIGHT`, and rational rank deficiency over $\mathbb{Q}$. |
-| [`sandbox_probe.py`](src/rlvr_qa_harness/sandbox_probe.py) | Grader `.py` file or task directory (with optional `task.toml`) | `IN_PROCESS_SOLVER_IMPORT`, `DUCKTYPE_EQUALITY_ORACLE`, `UNGUARDED_ARTIFACT_SYMLINK`, `INNER_TIMEOUT_OVERFLOW`, `CHILD_CLOCK_TRUST`, `WEAK_HASH_ANSWER_ORACLE`, `STDOUT_VERDICT_CHANNEL`, `UNSEEDED_RANDOMNESS`, and `MUTABLE_GLOBAL_TEST_DATA`. |
-| [`xlsx_audit.py`](src/rlvr_qa_harness/xlsx_audit.py) | OpenXML `.xlsx` archive, graded outputs, mutable inputs | ZipSlip / bomb archives (`SECURITY_ARCHIVE_ERROR`), `HARDCODED_OUTPUT`, `DISCONNECTED_OUTPUT`, `STALE_CACHED_VALUE`, `CIRCULAR_DEPENDENCY`, `VOLATILE_FORMULA`, and `INSENSITIVE_OUTPUT` under built-in or headless LibreOffice recalculation. |
-| [`shortcut.py`](src/rlvr_qa_harness/shortcut.py) | Black-box `int -> int` target and optional `BitVecBuilder` circuit | Small-domain enumeration, sampled BLR + bit-packed $\mathbb{F}_2$ Gaussian elimination (`probe_gf2_linearity`), and watched-literal 1-UIP CDCL SAT inversion (`MiniCDCL`). |
-
-```python
-import json
-from pathlib import Path
-
-from rlvr_qa_harness import audit_fault_matrix, audit_grader_path, load_rubric_matrix_spec
-
-spec = json.loads(Path("examples/billing_rubric.json").read_text(encoding="utf-8"))
-criteria, golden, slip_verdicts, slips, noop = load_rubric_matrix_spec(spec)
-rubric_rep = audit_fault_matrix(criteria, golden, slip_verdicts, slips=slips, noop_verdicts=noop)
-print(rubric_rep.matrix_rank, rubric_rep.criterion_count)  # 3 5
-
-grader_rep = audit_grader_path("examples/leaky_verifier")
-print([f.kind for f in grader_rep.findings])
-```
-
-## CLI policy
+### Use the checks in CI
 
 ```sh
 rlvr-qa rubric examples/billing_rubric.json --max-noop-ratio 0.20 --max-cascade-multiplier 2.0
-rlvr-qa grader examples/leaky_verifier --strict-warnings
-rlvr-qa xlsx model.xlsx -i Inputs!B2 -i Inputs!B3 -o Summary!F10 --backend auto
+rlvr-qa grader examples/leaky_verifier --strict-warnings --json
+rlvr-qa xlsx model.xlsx -i 'Inputs!B2' -i 'Inputs!B3' -o 'Summary!F10' --backend builtin
 rlvr-qa cnf instance.cnf --max-conflicts 50000 --time-limit 5.0 --fail-if-sat --json
 ```
 
-| Command / flag | Exit behavior |
+The last two commands use your own files. The built-in workbook evaluator handles
+arithmetic, comparisons, cross-sheet references and common functions such as
+`SUMIF` and `ROUND`. The default `auto` uses LibreOffice when available and
+otherwise selects the built-in evaluator. Pin the backend for reproducible runs.
+
+All commands support `--json`. Use the exit code to decide whether to stop a job.
+
+| Code | Meaning |
 | --- | --- |
-| `rubric`, `grader`, `xlsx` | `0` when no `ERROR` finding is present; `2` when an `ERROR` occurs (or when `--strict-warnings` is set and a `WARNING` occurs). |
-| `cnf` | `0` on completion within budget. With `--fail-if-sat`, exits `2` on `SAT` or `BUDGET_EXCEEDED`; with `--fail-on-budget`, exits `2` on `BUDGET_EXCEEDED`. |
-| Invalid arguments, malformed JSON/DIMACS, or missing paths | `1` with a diagnostic message on `stderr`. |
+| `0` | The configured checks passed. By default `cnf` returns zero even on `BUDGET_EXCEEDED`. |
+| `1` | The command could not process its arguments or input, such as malformed JSON or DIMACS. |
+| `2` | An audit found an error, or a warning with `--strict-warnings`. For `cnf`, `--fail-if-sat` rejects both SAT and budget exhaustion. `--fail-on-budget` rejects budget exhaustion alone. |
 
-The built-in `.xlsx` evaluator supports arithmetic, comparisons, ranges, cross-sheet
-references, and standard aggregations (`SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
-`COUNTA`, `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `IF`, `IFERROR`, `AND`, `OR`, `NOT`,
-`SUMIF`, `COUNTIF`, `SUMPRODUCT`). Use `--backend libreoffice` for workbooks that call
-lookup or financial functions such as `XLOOKUP` or `IRR`. `sandbox_probe` inspects
-Python ASTs statically and complements, rather than replaces, container-level network
-and filesystem isolation.
-
-## Reproduce the checks
+## Development
 
 ```sh
 python -m pip install -e ".[dev]"
-ruff check src tests
+ruff check src tests examples
 mypy src
 pytest
 ```
 
-CI runs `ruff`, `mypy --strict`, the unit and differential SAT tests, and the
-[`docs/walkthrough.md`](docs/walkthrough.md) doctest session across Python 3.11–3.14
-on Linux and Windows.
+[CI](.github/workflows/ci.yml) runs the tests, including the walkthrough doctests,
+on Linux (Python 3.11–3.14) and Windows (3.12 and 3.14).
 
 [MIT license](LICENSE)
