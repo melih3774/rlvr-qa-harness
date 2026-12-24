@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="268" viewBox="0 0 920 268"
+     role="img" aria-labelledby="title description">
+  <title id="title">Fault matrix of a five-criterion rubric with rank 3</title>
+  <desc id="description">Rows are four single-fault slips and columns are five two-point criteria.
+    Slip s2_tax fails c2_tax, c3_total, and c4_margin together for a 6-point loss. Columns c3_total
+    and c4_margin share identical failure vectors, while c5_memo never trips even when memo is mutated.</desc>
+  <rect width="920" height="268" rx="8" fill="#101b27"/>
+
+  <!-- Highlight bands: duplicate columns c3_total/c4_margin and dead column c5_memo -->
+  <rect x="404" y="14" width="228" height="240" rx="5" fill="#1b2838" stroke="#354b63" stroke-dasharray="4 4"/>
+  <rect x="644" y="14" width="110" height="240" rx="5" fill="#2b211d" stroke="#7c5638" stroke-dasharray="4 4"/>
+
+  <!-- Row guide rules -->
+  <path d="M24 62H896 M24 108H896 M24 154H896 M24 200H896" stroke="#243444" stroke-width="1"/>
+
+  <g font-family="Consolas, 'Liberation Mono', monospace" font-size="14">
+    <!-- Column headers -->
+    <g font-weight="bold" fill="#cbd7e3">
+      <text x="28" y="38">single-fault slip</text>
+      <text x="226" y="38" text-anchor="middle">c1_parse</text>
+      <text x="342" y="38" text-anchor="middle">c2_tax</text>
+      <text x="458" y="38" text-anchor="middle" fill="#8abaff">c3_total</text>
+      <text x="574" y="38" text-anchor="middle" fill="#8abaff">c4_margin</text>
+      <text x="699" y="38" text-anchor="middle" fill="#ffba72">c5_memo</text>
+      <text x="832" y="38" text-anchor="middle">loss</text>
+    </g>
+    <g font-size="11.5" fill="#7f93a8" text-anchor="middle">
+      <text x="226" y="54">workbook 2pt</text>
+      <text x="342" y="54">workbook 2pt</text>
+      <text x="458" y="54" fill="#8abaff">duplicate col</text>
+      <text x="574" y="54" fill="#8abaff">duplicate col</text>
+      <text x="699" y="54" fill="#ffba72">memo 2pt (dead)</text>
+      <text x="832" y="54">pts (ratio)</text>
+    </g>
+
+    <!-- Row 1: s1_parse -->
+    <text x="28" y="90" fill="#e0e9f2" font-weight="bold">s1_parse</text>
+    <rect x="184" y="70" width="84" height="30" rx="4" fill="#17393e" stroke="#69dfcf" stroke-width="1.6"/>
+    <text x="226" y="90" fill="#b3f7ed" text-anchor="middle" font-weight="bold">FAIL</text>
+    <rect x="300" y="70" width="84" height="30" rx="4" fill="#152230" stroke="#2d4052"/>
+    <text x="342" y="90" fill="#63788d" text-anchor="middle">pass</text>
+    <rect x="416" y="70" width="84" height="30" rx="4" fill="#152230" stroke="#2d4052"/>
+    <text x="458" y="90" fill="#63788d" text-anchor="middle">pass</text>
+    <rect x="532" y="70" width="84" height="30" rx="4" fill="#152230" stroke="#2d4052"/>
+    <text x="574" y="90" fill="#63788d" text-anchor="middle">pass</text>
+    <rect x="657" y="70" width="84" height="30" rx="4" fill="#152230" stroke="#2d4052"/>
+    <text x="699" y="90" fill="#63788d" text-anchor="middle">pass</text>
+    <text x="832" y="90" fill="#cbd7e3" text-anchor="middle">2.0 (1.0x)</text>
+
+    <!-- Row 2: s2_tax (3.0x cascade across c2_tax, c3_total, c4_margin) -->
+    <text x="28" y="136" fill="#ffba72" font-weight="bold">s2_tax</text>
+    <rect x="184" y="116" width="84" height="30" rx="4" fill="#152230" stroke="#2d4052"/>
+    <text x="226" y="136" fill="#63788d" text-anchor="middle">pass</text>
+    <rect x="300" y="116" width="84" height="30" rx="4" fill="#ffba72" stroke="#ffba72"/>
+    <text x="342" y="136" fill="#101b27" text-anchor="middle" font-weight="bold">FAIL</text>
+    <rect x="416" y="116" width="84" height="30" rx="4" fill="#ffba72" stroke="#ffba72"/>
+    <text x="458" y="136" fill="#101b27" text-anchor="middle" font-weight="bold">FAIL</text>
+    <rect x="532" y="116" width="84" height="30" rx="4" fill="#ffba72" stroke="#ffba72"/>
+    <text x="574" y="136" fill="#101b27" text-anchor="middle" font-weight="bold">FAIL</text>
+    <rect x="657" y="116" width="84" height="30" rx="4" fill="#152230" stroke="#2d4052"/>
+    <text x="699" y="136" fill="#63788d" text-anchor="middle">pass</text>
+    <text x="832" y="136" fill="#ffba72" text-anchor="middle" font-weight="bold">6.0 (3.0x)</text>
+
+    <!-- Row 3: s3_rounding -->
+    <text x="28" y="182" fill="#e0e9f2" font-weight="bold">s3_rounding</text>
+    <rect x="184" y="162" width="84" height="30" rx="4" fill="#152230" stroke="#2d4052"/>
+    <text x="226" y="182" fill="#63788d" text-anchor="middle">pass</text>
+    <rect x="300" y="162" width="84" height="30" rx="4" fill="#152230" stroke="#2d4052"/>
+    <text x="342" y="182" fill="#63788d" text-anchor="middle">pass</text>
+    <rect x="416" y="162" width="84" height="30" rx="4" fill="#1b314f" stroke="#8abaff" stroke-width="1.6"/>
+    <text x="458" y="182" fill="#c7deff" text-anchor="middle" font-weight="bold">FAIL</text>
+    <rect x="532" y="162" width="84" height="30" rx="4" fill="#1b314f" stroke="#8abaff" stroke-width="1.6"/>
+    <text x="574" y="182" fill="#c7deff" text-anchor="middle" font-weight="bold">FAIL</text>
+    <rect x="657" y="162" width="84" height="30" rx="4" fill="#152230" stroke="#2d4052"/>
+    <text x="699" y="182" fill="#63788d" text-anchor="middle">pass</text>
+    <text x="832" y="182" fill="#8abaff" text-anchor="middle">4.0 (2.0x)</text>
+
+    <!-- Row 4: s4_memo_stale (mutates memo only, 0.0 loss -> BLIND_SPOT + ARTIFACT_DESYNC) -->
+    <text x="28" y="228" fill="#ffba72" font-weight="bold">s4_memo_stale</text>
+    <rect x="184" y="208" width="84" height="30" rx="4" fill="#152230" stroke="#2d4052"/>
+    <text x="226" y="228" fill="#63788d" text-anchor="middle">pass</text>
+    <rect x="300" y="208" width="84" height="30" rx="4" fill="#152230" stroke="#2d4052"/>
+    <text x="342" y="228" fill="#63788d" text-anchor="middle">pass</text>
+    <rect x="416" y="208" width="84" height="30" rx="4" fill="#152230" stroke="#2d4052"/>
+    <text x="458" y="228" fill="#63788d" text-anchor="middle">pass</text>
+    <rect x="532" y="208" width="84" height="30" rx="4" fill="#152230" stroke="#2d4052"/>
+    <text x="574" y="228" fill="#63788d" text-anchor="middle">pass</text>
+    <rect x="657" y="208" width="84" height="30" rx="4" fill="#392e24" stroke="#ffba72" stroke-width="1.6"/>
+    <text x="699" y="228" fill="#ffba72" text-anchor="middle" font-weight="bold">pass</text>
+    <text x="832" y="228" fill="#ffba72" text-anchor="middle" font-weight="bold">0.0 (blind)</text>
+  </g>
+</svg>

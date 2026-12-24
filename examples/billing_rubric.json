@@ -1,0 +1,35 @@
+{
+  "criteria": [
+    {"id": "c1_parse", "weight": 2.0, "artifact": "workbook", "description": "Normalize line-item quantities"},
+    {"id": "c2_tax", "weight": 2.0, "artifact": "workbook", "description": "Apply statutory tax bracket"},
+    {"id": "c3_total", "weight": 2.0, "artifact": "workbook", "description": "Compute invoice total"},
+    {"id": "c4_margin", "weight": 2.0, "artifact": "workbook", "description": "Compute net margin"},
+    {"id": "c5_memo", "weight": 2.0, "artifact": "memo", "description": "Report headline total in memo"}
+  ],
+  "golden": {
+    "c1_parse": true,
+    "c2_tax": true,
+    "c3_total": true,
+    "c4_margin": true,
+    "c5_memo": true
+  },
+  "noop": {
+    "c1_parse": false,
+    "c2_tax": false,
+    "c3_total": false,
+    "c4_margin": false,
+    "c5_memo": false
+  },
+  "slips": [
+    {"id": "s1_parse", "root_criteria": ["c1_parse"], "mutated_artifacts": ["workbook"]},
+    {"id": "s2_tax", "root_criteria": ["c2_tax"], "mutated_artifacts": ["workbook"]},
+    {"id": "s3_rounding", "root_criteria": ["c3_total"], "mutated_artifacts": ["workbook"]},
+    {"id": "s4_memo_stale", "root_criteria": ["c5_memo"], "mutated_artifacts": ["memo"]}
+  ],
+  "slip_verdicts": {
+    "s1_parse": {"c1_parse": false, "c2_tax": true, "c3_total": true, "c4_margin": true, "c5_memo": true},
+    "s2_tax": {"c1_parse": true, "c2_tax": false, "c3_total": false, "c4_margin": false, "c5_memo": true},
+    "s3_rounding": {"c1_parse": true, "c2_tax": true, "c3_total": false, "c4_margin": false, "c5_memo": true},
+    "s4_memo_stale": {"c1_parse": true, "c2_tax": true, "c3_total": true, "c4_margin": true, "c5_memo": true}
+  }
+}
