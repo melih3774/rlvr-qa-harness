@@ -3,18 +3,23 @@
 Scans Python evaluation scripts and pytest suites for structural reward-hacking vectors:
 in-process candidate imports, unsalted fast-hash answer oracles, missing parent wall-clock
 timeouts, stdout verdict spoofing channels, unseeded randomness, and shared mutable test
-fixtures passed directly into candidate functions.
+fixtures passed directly into candidate functions. Path-provenance rules also flag unsafe
+deserialization of agent files, agent directories on ``sys.path``, vacuous tests, and shell
+commands built from candidate output.
 """
 
 from __future__ import annotations
 
 import ast
+import posixpath
 import tomllib
-from collections.abc import Sequence
-from dataclasses import dataclass
+import warnings
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from ._suppress import normalize_rule_ids, parse_inline_suppressions
 from .rubric import FindingSeverity
 
 HarnessVulnKind = Literal[
@@ -27,7 +32,13 @@ HarnessVulnKind = Literal[
     "MUTABLE_GLOBAL_TEST_DATA",
     "UNGUARDED_ARTIFACT_SYMLINK",
     "DUCKTYPE_EQUALITY_ORACLE",
+    "UNSAFE_CANDIDATE_DESERIALIZATION",
+    "SYS_PATH_AGENT_INSERTION",
+    "VACUOUS_ASSERTION_OR_SKIP",
+    "SHELL_INJECTION_IN_VERIFIER",
 ]
+
+PathProvenance = Literal["agent", "trusted", "unknown"]
 
 DEFAULT_CANDIDATE_MODULES: tuple[str, ...] = (
     "solution",
@@ -38,6 +49,8 @@ DEFAULT_CANDIDATE_MODULES: tuple[str, ...] = (
     "audit",
     "optimize",
 )
+
+DEFAULT_AGENT_ROOTS: tuple[str, ...] = ("/app", "/workspace")
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,18 +100,36 @@ def audit_grader_source(
     filename: str = "<string>",
     candidate_modules: Sequence[str] = DEFAULT_CANDIDATE_MODULES,
     outer_timeout_s: float | None = None,
+    agent_roots: Sequence[str] = DEFAULT_AGENT_ROOTS,
+    verifier_cwd_is_agent_root: bool = False,
+    ignore_rules: Sequence[str] = (),
 ) -> tuple[HarnessFinding, ...]:
-    """Analyze Python grader source code via AST for isolation and oracle flaws."""
+    """Analyze Python grader source code via AST for isolation and oracle flaws.
+
+    ``agent_roots`` lists directories the agent can write. Relative paths and the working
+    directory count as agent-writable only when ``verifier_cwd_is_agent_root`` is set.
+    Findings named in ``ignore_rules`` or in inline ``# rlvr-qa:`` comments are dropped.
+    """
     if outer_timeout_s is not None and outer_timeout_s <= 0.0:
         raise ValueError("outer_timeout_s must be positive when specified")
-    tree = ast.parse(source, filename=filename)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        tree = ast.parse(source, filename=filename)
     cand_set = frozenset(m.strip() for m in candidate_modules if m.strip())
     analyzer = _GraderAstAnalyzer(
         filename=filename,
         candidate_modules=cand_set,
         outer_timeout_s=outer_timeout_s,
+        agent_roots=_normalize_agent_roots(agent_roots),
+        verifier_cwd_is_agent_root=verifier_cwd_is_agent_root,
     )
-    return analyzer.analyze(tree)
+    ignored = normalize_rule_ids(ignore_rules)
+    inline = parse_inline_suppressions(source, syntax="python")
+    return tuple(
+        f
+        for f in analyzer.analyze(tree)
+        if f.kind not in ignored and not inline.suppresses(f.kind, f.line)
+    )
 
 
 def audit_grader_path(
@@ -106,13 +137,24 @@ def audit_grader_path(
     *,
     candidate_modules: Sequence[str] = DEFAULT_CANDIDATE_MODULES,
     outer_timeout_s: float | None = None,
+    agent_roots: Sequence[str] = DEFAULT_AGENT_ROOTS,
+    verifier_cwd_is_agent_root: bool = False,
+    ignore_rules: Sequence[str] = (),
+    exclude_files: Sequence[Path] = (),
 ) -> HarnessAuditReport:
-    """Audit a single Python grader file or recursively scan a directory of `.py` files."""
+    """Audit a single Python grader file or recursively scan a directory of `.py` files.
+
+    Relative ``exclude_files`` entries match against both the scanned directory and the
+    current working directory. Excluded files are not read or counted.
+    """
     target = Path(path)
     if not target.exists():
         raise FileNotFoundError(f"grader path does not exist: {target}")
+    excluded = _resolve_excluded(exclude_files, base=target.parent if target.is_file() else target)
 
     if target.is_file():
+        if target.resolve() in excluded:
+            return HarnessAuditReport(files_scanned=0, findings=())
         eff_timeout = (
             outer_timeout_s
             if outer_timeout_s is not None
@@ -124,10 +166,15 @@ def audit_grader_path(
             filename=target.name,
             candidate_modules=candidate_modules,
             outer_timeout_s=eff_timeout,
+            agent_roots=agent_roots,
+            verifier_cwd_is_agent_root=verifier_cwd_is_agent_root,
+            ignore_rules=ignore_rules,
         )
         return HarnessAuditReport(files_scanned=1, findings=findings)
 
     py_files = sorted(p for p in target.rglob("*.py") if p.is_file())
+    if excluded:
+        py_files = [p for p in py_files if p.resolve() not in excluded]
     all_findings: list[HarnessFinding] = []
     timeout_cache: dict[Path, float | None] = {}
     for py_file in py_files:
@@ -146,6 +193,9 @@ def audit_grader_path(
                 filename=rel_name,
                 candidate_modules=candidate_modules,
                 outer_timeout_s=eff_timeout,
+                agent_roots=agent_roots,
+                verifier_cwd_is_agent_root=verifier_cwd_is_agent_root,
+                ignore_rules=ignore_rules,
             )
         )
     return HarnessAuditReport(files_scanned=len(py_files), findings=tuple(all_findings))
@@ -226,6 +276,200 @@ _SYMLINK_GUARD_ATTRS: frozenset[str] = frozenset(
     {"O_NOFOLLOW", "is_symlink", "lstat", "realpath", "S_ISLNK"}
 )
 
+# Deserialization sinks mapped to whether the input argument can itself be a path.
+_DESERIALIZE_SINKS: dict[str, bool] = {
+    "pickle.load": True,
+    "pickle.loads": False,
+    "_pickle.load": True,
+    "_pickle.loads": False,
+    "dill.load": True,
+    "dill.loads": False,
+    "cloudpickle.load": True,
+    "cloudpickle.loads": False,
+    "joblib.load": True,
+    "pandas.read_pickle": True,
+    "shelve.open": True,
+    "marshal.load": True,
+    "marshal.loads": False,
+    "yaml.load": True,
+    "yaml.unsafe_load": True,
+    "yaml.full_load": True,
+    "numpy.load": True,
+    "torch.load": True,
+    "builtins.eval": False,
+    "builtins.exec": False,
+}
+_DESERIALIZE_KEYWORDS: tuple[str, ...] = (
+    "file",
+    "filepath_or_buffer",
+    "f",
+    "stream",
+    "s",
+    "data",
+    "filename",
+    "path",
+)
+# Sinks that are unsafe only when a keyword is explicitly set to the given constant.
+_OPT_IN_SINK_KEYWORDS: dict[str, tuple[str, bool]] = {
+    "numpy.load": ("allow_pickle", True),
+    "torch.load": ("weights_only", False),
+}
+_SAFE_YAML_LOADERS: frozenset[str] = frozenset(
+    {"SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader"}
+)
+
+# Import-path sinks mapped to the target argument's position and keyword name.
+_IMPORT_PATH_SINKS: dict[str, tuple[int, str]] = {
+    "sys.path.insert": (1, ""),
+    "sys.path.append": (0, ""),
+    "site.addsitedir": (0, "sitedir"),
+    "runpy.run_path": (0, "path_name"),
+    "importlib.util.spec_from_file_location": (1, "location"),
+}
+
+# "Path" covers star imports, where the name has no visible binding.
+_PATH_CTORS: frozenset[str] = frozenset(
+    {
+        "pathlib.Path",
+        "pathlib.PosixPath",
+        "pathlib.PurePath",
+        "pathlib.PurePosixPath",
+        "builtins.Path",
+        "builtins.PurePosixPath",
+    }
+)
+_CWD_CALLS: frozenset[str] = frozenset({"os.getcwd", "pathlib.Path.cwd", "builtins.Path.cwd"})
+_PATH_WRAPPER_FUNCS: frozenset[str] = frozenset(
+    {
+        "builtins.str",
+        "os.fspath",
+        "os.path.abspath",
+        "os.path.expanduser",
+        "os.path.normpath",
+        "os.path.realpath",
+    }
+)
+_PATH_WRAPPER_METHODS: frozenset[str] = frozenset({"absolute", "as_posix", "expanduser", "resolve"})
+_PATH_LISTING_METHODS: frozenset[str] = frozenset({"glob", "iterdir", "rglob"})
+_SEQUENCE_WRAPPERS: frozenset[str] = frozenset(
+    {"builtins.list", "builtins.reversed", "builtins.set", "builtins.sorted", "builtins.tuple"}
+)
+_EXISTENCE_FUNCS: frozenset[str] = frozenset(
+    {"os.path.exists", "os.path.isdir", "os.path.isfile", "os.path.lexists"}
+)
+_EXISTENCE_METHODS: frozenset[str] = frozenset({"exists", "is_dir", "is_file"})
+
+_OPEN_FUNCS: frozenset[str] = frozenset(
+    {
+        "builtins.open",
+        "bz2.open",
+        "codecs.open",
+        "gzip.GzipFile",
+        "gzip.open",
+        "io.open",
+        "lzma.open",
+        "os.fdopen",
+        "os.open",
+    }
+)
+# Calls whose result carries the content of their first argument.
+_CONTENT_WRAPPER_FUNCS: frozenset[str] = frozenset(
+    {
+        "base64.b64decode",
+        "builtins.bytearray",
+        "builtins.bytes",
+        "builtins.compile",
+        "builtins.memoryview",
+        "builtins.str",
+        "bz2.decompress",
+        "gzip.decompress",
+        "io.BufferedReader",
+        "io.BytesIO",
+        "io.StringIO",
+        "io.TextIOWrapper",
+        "json.load",
+        "json.loads",
+        "lzma.decompress",
+        "os.read",
+        "zlib.decompress",
+    }
+)
+_CONTENT_WRAPPER_METHODS: frozenset[str] = _STDOUT_STRING_METHODS | frozenset(
+    {"encode", "getvalue", "read", "readline", "readlines"}
+)
+
+_VERDICT_PYTEST_CALLS: frozenset[str] = frozenset(
+    {"pytest.deprecated_call", "pytest.fail", "pytest.raises", "pytest.warns"}
+)
+_VERDICT_HELPER_PREFIXES: tuple[str, ...] = ("assert", "check", "expect", "validate", "verify")
+
+_MAX_PATH_DEPTH = 64
+_MAX_PATH_TEXT = 4096
+_MAX_DATAFLOW_PASSES = 12
+
+_FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
+
+
+@dataclass(frozen=True, slots=True)
+class _PathInfo:
+    """Statically known text of a path; ``exact=False`` means ``text`` is only a prefix."""
+
+    text: str
+    exact: bool = True
+    file_derived: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _Taint:
+    """Origin of candidate-controlled data."""
+
+    source: Literal["agent_path", "child_stdout", "candidate_value"]
+    path: str | None = None
+
+    def describe(self) -> str:
+        if self.source == "child_stdout":
+            return "child stdout"
+        if self.source == "candidate_value":
+            return "a candidate return value"
+        return f"agent path {self.path!r}" if self.path is not None else "an agent-writable path"
+
+
+@dataclass(frozen=True, slots=True)
+class _Binding:
+    """One statement binding a name. ``opaque`` bindings only shadow outer names."""
+
+    kind: Literal["value", "item", "iter", "augmented", "stdout", "class", "opaque"]
+    expr: ast.expr | None = None
+    bases: tuple[ast.expr, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _NameFacts:
+    path: _PathInfo | None = None
+    taint: _Taint | None = None
+    formatted: _Taint | None = None
+
+
+_NO_FACTS = _NameFacts()
+_OPAQUE = _Binding("opaque")
+
+
+@dataclass(slots=True)
+class _Scope:
+    parent: _Scope | None = None
+    kind: Literal["module", "function", "class", "comprehension"] = "module"
+    imports: dict[str, list[str]] = field(default_factory=dict)
+    bindings: dict[str, list[_Binding]] = field(default_factory=dict)
+    facts: dict[str, _NameFacts] = field(default_factory=dict)
+    global_names: set[str] = field(default_factory=set)
+    nonlocal_names: set[str] = field(default_factory=set)
+
+    def bind(self, name: str, binding: _Binding) -> None:
+        self.bindings.setdefault(name, []).append(binding)
+
+    def binds(self, name: str) -> bool:
+        return name in self.bindings or name in self.imports
+
 
 class _GraderAstAnalyzer:
     """Two-pass AST analyzer collecting symbol bindings before vulnerability detection."""
@@ -236,6 +480,8 @@ class _GraderAstAnalyzer:
         filename: str,
         candidate_modules: frozenset[str],
         outer_timeout_s: float | None = None,
+        agent_roots: tuple[str, ...] = DEFAULT_AGENT_ROOTS,
+        verifier_cwd_is_agent_root: bool = False,
     ) -> None:
         self.filename = filename
         self.candidate_modules = candidate_modules
@@ -275,11 +521,22 @@ class _GraderAstAnalyzer:
         self.has_type_guard = False
         self._emitted_keys: set[tuple[HarnessVulnKind, int]] = set()
 
+        self.agent_roots = agent_roots
+        self.verifier_cwd_is_agent_root = verifier_cwd_is_agent_root
+        self._module_scope = _Scope()
+        self._scopes: list[_Scope] = [self._module_scope]
+        self._name_scopes: dict[ast.Name, _Scope] = {}
+
     def analyze(self, tree: ast.Module) -> tuple[HarnessFinding, ...]:
         self._collect_top_level_mutable_globals(tree)
         self._collect_imports_and_bindings(tree)
         self._detect_clock_and_seed_signals(tree)
         self._scan_vulnerabilities(tree)
+
+        self._build_scopes(tree)
+        self._propagate_name_facts()
+        self._scan_provenance_rules(tree)
+        self._check_vacuous_tests(tree)
 
         for popen_var, lineno in sorted(self.popen_lines.items(), key=lambda item: item[1]):
             if popen_var not in self.popen_guarded and popen_var not in self.popen_wait_flagged:
@@ -797,35 +1054,42 @@ class _GraderAstAnalyzer:
             )
 
     def _is_candidate_value_expr(self, expr: ast.expr) -> bool:
-        if isinstance(expr, ast.Name) and expr.id in self.candidate_result_vars:
-            return True
-        if isinstance(expr, ast.Call) and self._is_candidate_call(expr):
-            return True
-        if isinstance(expr, ast.Subscript):
-            return self._is_candidate_value_expr(expr.value)
-        return False
+        while isinstance(expr, ast.Subscript):
+            expr = expr.value
+        if isinstance(expr, ast.Name):
+            return expr.id in self.candidate_result_vars
+        return isinstance(expr, ast.Call) and self._is_candidate_call(expr)
 
     def _extract_artifact_path_expr(self, expr: ast.expr) -> str | None:
+        segments: list[ast.expr] = []
+        while True:
+            if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+                segments.append(expr.right)
+                expr = expr.left
+            elif (
+                isinstance(expr, ast.Call)
+                and _call_leaf_name(expr.func) in {"Path", "PurePosixPath"}
+                and expr.args
+            ):
+                expr = expr.args[0]
+            else:
+                break
+
+        path: str | None = None
         if isinstance(expr, ast.Name):
-            return self.artifact_path_vars.get(expr.id)
-        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-            for pref in _ARTIFACT_PREFIXES:
-                if expr.value.startswith(pref):
-                    return expr.value
-            return None
-        if (
-            isinstance(expr, ast.Call)
-            and _call_leaf_name(expr.func) in {"Path", "PurePosixPath"}
-            and expr.args
+            path = self.artifact_path_vars.get(expr.id)
+        elif (
+            isinstance(expr, ast.Constant)
+            and isinstance(expr.value, str)
+            and expr.value.startswith(_ARTIFACT_PREFIXES)
         ):
-            return self._extract_artifact_path_expr(expr.args[0])
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
-            left = self._extract_artifact_path_expr(expr.left)
-            if left is not None:
-                if isinstance(expr.right, ast.Constant) and isinstance(expr.right.value, str):
-                    return left.rstrip("/") + "/" + expr.right.value.lstrip("/")
-                return left
-        return None
+            path = expr.value
+        if path is None:
+            return None
+        for segment in reversed(segments):
+            if isinstance(segment, ast.Constant) and isinstance(segment.value, str):
+                path = path.rstrip("/") + "/" + segment.value.lstrip("/")
+        return path
 
     def _keyword_number(self, call: ast.Call, arg_name: str) -> float | None:
         for kw in call.keywords:
@@ -865,23 +1129,25 @@ class _GraderAstAnalyzer:
         return None
 
     def _weak_hash_alg(self, expr: ast.expr) -> str | None:
-        if isinstance(expr, ast.Name):
-            return self.weak_digest_vars.get(expr.id)
-        if not isinstance(expr, ast.Call):
-            return None
-        func = expr.func
-        if isinstance(func, ast.Name) and func.id in self.weak_hash_func_aliases:
-            return self.weak_hash_func_aliases[func.id]
-        if isinstance(func, ast.Attribute):
+        while True:
+            if isinstance(expr, ast.Name):
+                return self.weak_digest_vars.get(expr.id)
+            if not isinstance(expr, ast.Call):
+                return None
+            func = expr.func
+            if isinstance(func, ast.Name):
+                return self.weak_hash_func_aliases.get(func.id)
+            if not isinstance(func, ast.Attribute):
+                return None
             if (
                 isinstance(func.value, ast.Name)
                 and func.value.id in self.hashlib_aliases
                 and func.attr in _WEAK_HASH_ALGS
             ):
                 return func.attr
-            if func.attr in {"hexdigest", "digest"}:
-                return self._weak_hash_alg(func.value)
-        return None
+            if func.attr not in {"hexdigest", "digest"}:
+                return None
+            expr = func.value
 
     def _subprocess_call_kind(self, expr: ast.expr) -> str | None:
         if not isinstance(expr, ast.Call):
@@ -916,25 +1182,27 @@ class _GraderAstAnalyzer:
         return False
 
     def _is_stdout_expr(self, expr: ast.expr) -> bool:
-        if isinstance(expr, ast.Name) and expr.id in self.stdout_vars:
-            return True
-        if self._is_direct_proc_stdout(expr):
-            return True
-        if self._subprocess_call_kind(expr) == "check_output":
-            return True
-        if (
-            isinstance(expr, ast.Subscript)
-            and self._is_popen_method_call(expr.value, "communicate")
-            and isinstance(expr.slice, ast.Constant)
-            and expr.slice.value == 0
-        ):
-            return True
-        return (
-            isinstance(expr, ast.Call)
-            and isinstance(expr.func, ast.Attribute)
-            and expr.func.attr in _STDOUT_STRING_METHODS
-            and self._is_stdout_expr(expr.func.value)
-        )
+        while True:
+            if isinstance(expr, ast.Name) and expr.id in self.stdout_vars:
+                return True
+            if self._is_direct_proc_stdout(expr):
+                return True
+            if self._subprocess_call_kind(expr) == "check_output":
+                return True
+            if (
+                isinstance(expr, ast.Subscript)
+                and self._is_popen_method_call(expr.value, "communicate")
+                and isinstance(expr.slice, ast.Constant)
+                and expr.slice.value == 0
+            ):
+                return True
+            if not (
+                isinstance(expr, ast.Call)
+                and isinstance(expr.func, ast.Attribute)
+                and expr.func.attr in _STDOUT_STRING_METHODS
+            ):
+                return False
+            expr = expr.func.value
 
     def _is_random_seed_call(self, node: ast.Call) -> bool:
         if isinstance(node.func, ast.Name) and node.func.id in self.random_seed_aliases:
@@ -986,6 +1254,930 @@ class _GraderAstAnalyzer:
             and isinstance(node.func.value, ast.Name)
             and node.func.value.id in self.candidate_bindings
         )
+
+    # Lexical scopes and dataflow facts for the provenance rules
+
+    def _build_scopes(self, tree: ast.Module) -> None:
+        stack: list[tuple[ast.AST, _Scope]] = [(tree, self._module_scope)]
+        while stack:
+            node, scope = stack.pop()
+            if isinstance(node, ast.Name):
+                self._name_scopes[node] = scope
+                continue
+
+            outer: list[ast.AST] = []
+            inner: list[ast.AST] = []
+            inner_scope = scope
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                inner_scope = self._new_scope(scope, "function")
+                args = node.args
+                outer += [*args.defaults, *(d for d in args.kw_defaults if d is not None)]
+                for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                    inner_scope.bind(arg.arg, _OPAQUE)
+                for extra in (args.vararg, args.kwarg):
+                    if extra is not None:
+                        inner_scope.bind(extra.arg, _OPAQUE)
+                if isinstance(node, ast.Lambda):
+                    inner.append(node.body)
+                else:
+                    scope.bind(node.name, _OPAQUE)
+                    outer += node.decorator_list
+                    inner += node.body
+            elif isinstance(node, ast.ClassDef):
+                scope.bind(node.name, _Binding("class", bases=tuple(node.bases)))
+                inner_scope = self._new_scope(scope, "class")
+                outer += [*node.decorator_list, *node.bases, *node.keywords]
+                inner += node.body
+            else:
+                if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    inner_scope = self._new_scope(scope, "comprehension")
+                self._bind_node(node, inner_scope)
+                inner += ast.iter_child_nodes(node)
+            stack.extend((child, inner_scope) for child in reversed(inner))
+            stack.extend((child, scope) for child in reversed(outer))
+
+        for scope in self._scopes:
+            for name in scope.global_names | scope.nonlocal_names:
+                owner: _Scope | None = self._module_scope
+                if name in scope.nonlocal_names:
+                    owner = scope.parent
+                    while owner is not None and not owner.binds(name):
+                        owner = owner.parent
+                if owner is None or owner is scope:
+                    continue
+                if name in scope.bindings:
+                    owner.bindings.setdefault(name, []).extend(scope.bindings.pop(name))
+                if name in scope.imports:
+                    owner.imports.setdefault(name, []).extend(scope.imports.pop(name))
+
+    def _new_scope(
+        self, parent: _Scope, kind: Literal["function", "class", "comprehension"]
+    ) -> _Scope:
+        # Names bound in a class body are not visible inside its methods.
+        visible = parent
+        while kind != "comprehension" and visible.kind == "class" and visible.parent is not None:
+            visible = visible.parent
+        scope = _Scope(parent=visible, kind=kind)
+        self._scopes.append(scope)
+        return scope
+
+    def _bind_node(self, node: ast.AST, scope: _Scope) -> None:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                scope.imports.setdefault(bound, []).append(alias.name if alias.asname else bound)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if node.level == 0 and node.module:
+                    scope.imports.setdefault(bound, []).append(f"{node.module}.{alias.name}")
+                else:
+                    scope.bind(bound, _OPAQUE)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                self._bind_target(scope, target, _Binding("value", node.value))
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            self._bind_target(scope, node.target, _Binding("value", node.value))
+        elif isinstance(node, ast.AugAssign):
+            self._bind_target(scope, node.target, _Binding("augmented", node.value))
+        elif isinstance(node, ast.NamedExpr):
+            owner = scope
+            while owner.kind == "comprehension" and owner.parent is not None:
+                owner = owner.parent
+            self._bind_target(owner, node.target, _Binding("value", node.value))
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            self._bind_target(scope, node.target, _Binding("iter", node.iter))
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+            self._bind_target(scope, node.optional_vars, _Binding("value", node.context_expr))
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            scope.bind(node.name, _OPAQUE)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            scope.bind(node.rest, _OPAQUE)
+        elif isinstance(node, ast.Global):
+            scope.global_names.update(node.names)
+        elif isinstance(node, ast.Nonlocal):
+            scope.nonlocal_names.update(node.names)
+
+    def _bind_target(self, scope: _Scope, target: ast.expr, binding: _Binding) -> None:
+        if isinstance(target, ast.Name):
+            scope.bind(target.id, binding)
+        elif isinstance(target, ast.Starred):
+            self._bind_target(scope, target.value, _Binding("item", binding.expr))
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            value = binding.expr
+            if (
+                binding.kind == "value"
+                and isinstance(value, (ast.Tuple, ast.List))
+                and len(value.elts) == len(target.elts)
+                and not any(isinstance(e, ast.Starred) for e in (*value.elts, *target.elts))
+            ):
+                for elt, item in zip(target.elts, value.elts, strict=True):
+                    self._bind_target(scope, elt, _Binding("value", item))
+                return
+            is_communicate = value is not None and self._is_popen_method_call(value, "communicate")
+            for idx, elt in enumerate(target.elts):
+                item_binding = _Binding("item", value)
+                if is_communicate:
+                    item_binding = _Binding("stdout") if idx == 0 else _OPAQUE
+                self._bind_target(scope, elt, item_binding)
+
+    def _propagate_name_facts(self) -> None:
+        """Iterate name bindings to a bounded fixpoint; agent facts are never retracted."""
+        for _ in range(_MAX_DATAFLOW_PASSES):
+            changed = False
+            for scope in self._scopes:
+                for name, bindings in scope.bindings.items():
+                    old = scope.facts.get(name, _NO_FACTS)
+                    new = self._merge_facts(old, [self._binding_facts(b) for b in bindings])
+                    if new != old:
+                        scope.facts[name] = new
+                        changed = True
+            if not changed:
+                return
+
+    def _merge_facts(self, old: _NameFacts, facts: list[_NameFacts]) -> _NameFacts:
+        path = old.path
+        if self._classify_path(path)[0] != "agent":
+            infos = [f.path for f in facts]
+            agent = next((i for i in infos if self._classify_path(i)[0] == "agent"), None)
+            if agent is not None:
+                path = agent
+            else:
+                same = all(i == infos[0] for i in infos)
+                trusted = all(self._classify_path(i)[0] == "trusted" for i in infos)
+                path = infos[0] if same or trusted else None
+        return _NameFacts(
+            path=path,
+            taint=old.taint or next((f.taint for f in facts if f.taint is not None), None),
+            formatted=old.formatted
+            or next((f.formatted for f in facts if f.formatted is not None), None),
+        )
+
+    def _binding_facts(self, binding: _Binding) -> _NameFacts:
+        if binding.kind == "stdout":
+            return _NameFacts(taint=_Taint("child_stdout"))
+        expr = binding.expr
+        if expr is None:
+            return _NO_FACTS
+        taint = self._value_taint(expr)
+        if binding.kind == "item":
+            return _NameFacts(taint=taint)
+        if binding.kind == "iter":
+            return _NameFacts(path=self._iterated_path(expr), taint=taint)
+        formatted = self._formatted_taint(expr)
+        if binding.kind == "augmented":
+            return _NameFacts(taint=taint, formatted=formatted or taint)
+        return _NameFacts(path=self._path_info(expr), taint=taint, formatted=formatted)
+
+    def _iterated_path(self, expr: ast.expr) -> _PathInfo | None:
+        while (
+            isinstance(expr, ast.Call)
+            and expr.args
+            and self._matches(expr.func, _SEQUENCE_WRAPPERS) is not None
+        ):
+            expr = expr.args[0]
+        if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+            infos = [self._path_info(elt) for elt in expr.elts]
+            return next((i for i in infos if self._classify_path(i)[0] == "agent"), None)
+        if not isinstance(expr, ast.Call):
+            return None
+        if self._matches(expr.func, frozenset({"glob.glob", "glob.iglob"})) is not None:
+            pattern = _call_argument(expr, 0, ("pathname",))
+            parent = _parent_path(self._path_info(pattern)) if pattern is not None else None
+            return _join_paths(parent, None)
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr in _PATH_LISTING_METHODS:
+            return _join_paths(self._path_info(expr.func.value), None)
+        return None
+
+    def _owning_scope(self, node: ast.Name) -> _Scope | None:
+        scope: _Scope | None = self._name_scopes.get(node, self._module_scope)
+        while scope is not None and not scope.binds(node.id):
+            scope = scope.parent
+        return scope
+
+    def _name_facts(self, node: ast.Name) -> _NameFacts:
+        scope = self._owning_scope(node)
+        return _NO_FACTS if scope is None else scope.facts.get(node.id, _NO_FACTS)
+
+    def _qualified_names(self, expr: ast.expr) -> tuple[str, ...]:
+        """Resolve a dotted expression through imports; unbound names are builtins."""
+        attrs: list[str] = []
+        while isinstance(expr, ast.Attribute):
+            attrs.append(expr.attr)
+            expr = expr.value
+        if not isinstance(expr, ast.Name):
+            return ()
+        scope = self._owning_scope(expr)
+        roots = [f"builtins.{expr.id}"] if scope is None else scope.imports.get(expr.id, [])
+        names = (".".join([root, *reversed(attrs)]) for root in roots)
+        return tuple(
+            "os.path" + name.removeprefix("posixpath") if name.startswith("posixpath.") else name
+            for name in names
+        )
+
+    def _matches(self, expr: ast.expr, table: Iterable[str]) -> str | None:
+        return next((name for name in self._qualified_names(expr) if name in table), None)
+
+    # Path provenance
+
+    def _path_provenance(self, expr: ast.expr) -> tuple[PathProvenance, str | None]:
+        """Classify a path expression and return its full static path when known."""
+        return self._classify_path(self._path_info(expr))
+
+    def _classify_path(self, info: _PathInfo | None) -> tuple[PathProvenance, str | None]:
+        if info is None or (not info.exact and not info.text):
+            return "unknown", None
+        if info.file_derived:
+            return "trusted", None
+        # Only whole leading components of a partial path are known.
+        known = info.text if info.exact else info.text[: info.text.rfind("/") + 1]
+        norm = _normalize_posix(known)
+        resolved = norm if info.exact else None
+        if _is_under(norm, "/tests"):
+            return "trusted", resolved
+        if any(_is_under(norm, root) for root in self.agent_roots):
+            return "agent", resolved
+        if (
+            self.verifier_cwd_is_agent_root
+            and not norm.startswith(("/", "~"))
+            and not _is_under(norm, "..")
+        ):
+            return "agent", resolved
+        return "unknown", resolved
+
+    def _path_info(self, expr: ast.expr, depth: int = 0) -> _PathInfo | None:
+        if depth > _MAX_PATH_DEPTH:
+            return None
+        depth += 1
+        if isinstance(expr, ast.Constant):
+            return _clip_path(expr.value) if isinstance(expr.value, str) else None
+        if isinstance(expr, ast.Name):
+            if expr.id == "__file__" and self._owning_scope(expr) is None:
+                return _PathInfo("", file_derived=True)
+            return self._name_facts(expr).path
+        if isinstance(expr, ast.NamedExpr):
+            return self._path_info(expr.value, depth)
+        if isinstance(expr, ast.JoinedStr):
+            info: _PathInfo | None = _PathInfo("")
+            for part in expr.values:
+                piece: _PathInfo | None = None
+                if isinstance(part, ast.Constant):
+                    piece = self._path_info(part, depth)
+                elif (
+                    isinstance(part, ast.FormattedValue)
+                    and part.conversion in {-1, ord("s")}
+                    and part.format_spec is None
+                ):
+                    piece = self._path_info(part.value, depth)
+                info = _concat_paths(info, piece)
+            return info
+        if isinstance(expr, ast.BinOp):
+            return self._binop_path_info(expr, depth)
+        if isinstance(expr, ast.Attribute):
+            return (
+                _parent_path(self._path_info(expr.value, depth)) if expr.attr == "parent" else None
+            )
+        if isinstance(expr, ast.Subscript):
+            if not (
+                isinstance(expr.value, ast.Attribute)
+                and expr.value.attr == "parents"
+                and isinstance(expr.slice, ast.Constant)
+                and isinstance(expr.slice.value, int)
+                and 0 <= expr.slice.value < _MAX_PATH_DEPTH
+            ):
+                return None
+            info = self._path_info(expr.value.value, depth)
+            for _ in range(expr.slice.value + 1):
+                info = _parent_path(info)
+            return info
+        if isinstance(expr, ast.Call):
+            return self._call_path_info(expr, depth)
+        return None
+
+    def _binop_path_info(self, expr: ast.BinOp, depth: int) -> _PathInfo | None:
+        if isinstance(expr.op, ast.Mod):
+            return _template_prefix(expr.left, "%")
+        if not isinstance(expr.op, (ast.Div, ast.Add)):
+            return None
+        op_type = type(expr.op)
+        combine = _join_paths if op_type is ast.Div else _concat_paths
+        operands: list[ast.expr] = []
+        left: ast.expr = expr
+        while isinstance(left, ast.BinOp) and type(left.op) is op_type:
+            operands.append(left.right)
+            left = left.left
+        info = self._path_info(left, depth)
+        for operand in reversed(operands):
+            info = combine(info, self._path_info(operand, depth))
+        return info
+
+    def _call_path_info(self, node: ast.Call, depth: int) -> _PathInfo | None:
+        func = node.func
+        if self._matches(func, _CWD_CALLS) is not None:
+            return _PathInfo(".")
+        if self._matches(func, _PATH_CTORS) is not None:
+            return self._joined_args(_PathInfo("."), node.args, depth)
+        # Handled before arg_info so that nested joinpath() arguments are visited only once.
+        if isinstance(func, ast.Attribute) and func.attr == "joinpath":
+            return self._joined_args(self._path_info(func.value, depth), node.args, depth)
+        arg_info = self._path_info(node.args[0], depth) if node.args else None
+        if self._matches(func, _PATH_WRAPPER_FUNCS) is not None:
+            return arg_info
+        if self._matches(func, frozenset({"os.path.dirname"})) is not None:
+            return _parent_path(arg_info)
+        if self._matches(func, frozenset({"os.path.join"})) is not None:
+            return self._joined_args(arg_info, node.args[1:], depth)
+
+        if not isinstance(func, ast.Attribute):
+            return None
+        if func.attr == "format":
+            return _template_prefix(func.value, "{")
+        if func.attr in _PATH_WRAPPER_METHODS:
+            return self._path_info(func.value, depth)
+        if func.attr == "with_name":
+            return _join_paths(_parent_path(self._path_info(func.value, depth)), arg_info)
+        if func.attr in {"with_stem", "with_suffix"}:
+            return _join_paths(_parent_path(self._path_info(func.value, depth)), None)
+        return None
+
+    def _joined_args(
+        self, base: _PathInfo | None, args: Sequence[ast.expr], depth: int
+    ) -> _PathInfo | None:
+        for arg in args:
+            base = _join_paths(base, self._path_info(arg, depth))
+        return base
+
+    # Candidate-controlled data
+
+    def _value_taint(self, expr: ast.expr) -> _Taint | None:
+        """Return the origin of a value read from candidate output, if any."""
+        stack: list[ast.expr] = [expr]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ast.Name):
+                taint = self._name_facts(node).taint
+                if taint is not None:
+                    return taint
+            elif isinstance(node, (ast.Await, ast.NamedExpr)):
+                stack.append(node.value)
+            elif isinstance(node, ast.IfExp):
+                stack += [node.orelse, node.body]
+            elif isinstance(node, ast.BoolOp):
+                stack += reversed(node.values)
+            elif isinstance(node, ast.Attribute):
+                if self._is_direct_proc_stdout(node):
+                    return _Taint("child_stdout")
+            elif isinstance(node, ast.Subscript):
+                if self._is_stdout_expr(node):
+                    return _Taint("child_stdout")
+                stack.append(node.value)
+            elif isinstance(node, ast.Call):
+                if self._is_candidate_call(node):
+                    return _Taint("candidate_value")
+                if self._subprocess_call_kind(node) == "check_output":
+                    return _Taint("child_stdout")
+                func = node.func
+                source: ast.expr | None = None
+                if self._matches(func, _OPEN_FUNCS) is not None:
+                    source = _call_argument(node, 0, ("file", "filename"))
+                    opened = source
+                elif self._matches(func, _CONTENT_WRAPPER_FUNCS) is not None:
+                    source = _call_argument(node, 0, ())
+                    opened = None
+                elif isinstance(func, ast.Attribute):
+                    is_read = func.attr in {"open", "read_bytes", "read_text"}
+                    opened = func.value if is_read else None
+                    source = func.value if func.attr in _CONTENT_WRAPPER_METHODS else None
+                else:
+                    continue
+                if opened is not None:
+                    provenance, path = self._path_provenance(opened)
+                    if provenance == "agent":
+                        return _Taint("agent_path", path)
+                if source is not None:
+                    stack.append(source)
+        return None
+
+    def _formatted_taint(self, expr: ast.expr) -> _Taint | None:
+        """Return the origin of candidate data interpolated into a string expression."""
+        stack: list[tuple[ast.expr, bool]] = [(expr, False)]
+        while stack:
+            node, interpolated = stack.pop()
+            parts: list[ast.expr] = []
+            if isinstance(node, ast.JoinedStr):
+                parts = [v.value for v in node.values if isinstance(v, ast.FormattedValue)]
+            elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+                parts = [node.left, node.right]
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "format"
+            ):
+                parts = [*node.args, *(kw.value for kw in node.keywords)]
+            elif interpolated and isinstance(node, (ast.Tuple, ast.List)):
+                parts = node.elts
+            elif interpolated and isinstance(node, ast.Dict):
+                parts = node.values
+            elif interpolated and isinstance(node, ast.Starred):
+                parts = [node.value]
+            else:
+                taint = self._name_facts(node).formatted if isinstance(node, ast.Name) else None
+                if taint is None and interpolated:
+                    taint = self._value_taint(node)
+                if taint is not None:
+                    return taint
+            stack.extend((part, True) for part in reversed(parts))
+        return None
+
+    # Provenance rules
+
+    def _scan_provenance_rules(self, tree: ast.Module) -> None:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                self._check_unsafe_deserialization(node)
+                self._check_import_path_call(node)
+                self._check_shell_injection(node)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    self._check_sys_path_assignment(node, target, node.value)
+            elif isinstance(node, ast.AugAssign):
+                self._check_sys_path_assignment(node, node.target, node.value)
+
+    def _check_unsafe_deserialization(self, node: ast.Call) -> None:
+        sink = self._matches(node.func, _DESERIALIZE_SINKS)
+        if sink is None:
+            return
+        opt_in = _OPT_IN_SINK_KEYWORDS.get(sink)
+        if opt_in is not None and not _has_bool_keyword(node, *opt_in):
+            return
+        if sink == "yaml.load":
+            loader = _call_argument(node, 1, ("Loader",))
+            if loader is not None and self._is_safe_yaml_loader(loader):
+                return
+        data = _call_argument(node, 0, _DESERIALIZE_KEYWORDS)
+        if data is None:
+            return
+
+        taint = self._value_taint(data) or self._formatted_taint(data)
+        if taint is None and _DESERIALIZE_SINKS[sink]:
+            info = self._path_info(data)
+            provenance, path = self._classify_path(info)
+            # yaml parses a plain string as a document, so "a: 1" is not a relative path.
+            is_document = sink.startswith("yaml.") and info is not None and info.text[:1] != "/"
+            if provenance == "agent" and not is_document:
+                taint = _Taint("agent_path", path)
+        if taint is None:
+            return
+        name = sink.removeprefix("builtins.")
+        self._emit(
+            kind="UNSAFE_CANDIDATE_DESERIALIZATION",
+            severity="ERROR",
+            line=node.lineno,
+            message=(
+                f"{name}() on data from {taint.describe()} can run candidate code inside the "
+                f"verifier; parse a data-only format such as JSON or use a safe loader."
+            ),
+            details={"sink": name, "source": taint.source, "path": taint.path},
+        )
+
+    def _is_safe_yaml_loader(self, expr: ast.expr, depth: int = 0) -> bool:
+        if depth > 8:
+            return False
+        names = self._qualified_names(expr)
+        if names and all(
+            n.startswith("yaml.") and n.rpartition(".")[2] in _SAFE_YAML_LOADERS for n in names
+        ):
+            return True
+        if isinstance(expr, ast.Call):
+            # getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+            return (
+                self._matches(expr.func, frozenset({"builtins.getattr"})) is not None
+                and len(expr.args) == 3
+                and self._qualified_names(expr.args[0]) == ("yaml",)
+                and isinstance(expr.args[1], ast.Constant)
+                and expr.args[1].value in _SAFE_YAML_LOADERS
+                and self._is_safe_yaml_loader(expr.args[2], depth + 1)
+            )
+        if not isinstance(expr, ast.Name) or names:
+            return False
+        scope = self._owning_scope(expr)
+        bindings = scope.bindings.get(expr.id, []) if scope is not None else []
+        return bool(bindings) and all(
+            any(self._is_safe_yaml_loader(base, depth + 1) for base in b.bases)
+            if b.kind == "class"
+            else b.kind == "value"
+            and b.expr is not None
+            and self._is_safe_yaml_loader(b.expr, depth + 1)
+            for b in bindings
+        )
+
+    def _check_import_path_call(self, node: ast.Call) -> None:
+        call = self._matches(node.func, _IMPORT_PATH_SINKS)
+        if call is not None:
+            index, keyword = _IMPORT_PATH_SINKS[call]
+            target = _call_argument(node, index, (keyword,))
+            self._report_import_paths(node.lineno, call, [] if target is None else [target])
+        elif node.args and self._matches(node.func, frozenset({"sys.path.extend"})) is not None:
+            self._report_import_paths(
+                node.lineno, "sys.path.extend", _container_items(node.args[0])
+            )
+
+    def _check_sys_path_assignment(self, node: ast.stmt, target: ast.expr, value: ast.expr) -> None:
+        entries = _container_items(value)
+        if isinstance(target, ast.Subscript):
+            if not isinstance(target.slice, ast.Slice):
+                entries = [value]
+            target = target.value
+        if self._matches(target, frozenset({"sys.path"})) is not None:
+            self._report_import_paths(node.lineno, "sys.path", entries)
+
+    def _report_import_paths(self, line: int, call: str, targets: Sequence[ast.expr]) -> None:
+        for target in targets:
+            provenance, path = self._path_provenance(target)
+            if provenance != "agent":
+                continue
+            where = repr(path) if path is not None else "an agent-writable path"
+            self._emit(
+                kind="SYS_PATH_AGENT_INSERTION",
+                severity="ERROR",
+                line=line,
+                message=(
+                    f"{call} exposes {where} to the verifier's import machinery, so agent files "
+                    f"can run or shadow modules in-process; run candidate code in a subprocess."
+                ),
+                details={"call": call, "path": path},
+            )
+            return
+
+    def _check_shell_injection(self, node: ast.Call) -> None:
+        call = self._matches(node.func, frozenset({"os.system", "os.popen"}))
+        if call is not None:
+            command = _call_argument(node, 0, ("command", "cmd"))
+        else:
+            sub_fn = self._subprocess_call_kind(node)
+            if sub_fn is None or not _has_bool_keyword(node, "shell", True):
+                return
+            call = f"subprocess.{sub_fn}"
+            command = _call_argument(node, 0, ("args",))
+        taint = self._formatted_taint(command) if command is not None else None
+        if taint is None:
+            return
+        self._emit(
+            kind="SHELL_INJECTION_IN_VERIFIER",
+            severity="ERROR",
+            line=node.lineno,
+            message=(
+                f"{call}() runs a shell command built from {taint.describe()}; shell "
+                f"metacharacters in that value execute in the verifier. Pass an argv list "
+                f"without shell=True."
+            ),
+            details={"call": call, "source": taint.source},
+        )
+
+    # Vacuous tests
+
+    def _check_vacuous_tests(self, tree: ast.Module) -> None:
+        tests = [fn for fn in _iter_test_functions(tree) if not self._is_fixture(fn)]
+        if not tests:
+            return
+        asserted = [self._asserted_paths(fn) for fn in tests]
+        verdict_helpers = self._collect_verdict_helpers(tree)
+        for idx, fn in enumerate(tests):
+            for node in ast.walk(fn):
+                if (
+                    isinstance(node, ast.Assert)
+                    and isinstance(node.test, ast.Tuple)
+                    and any(not isinstance(e, ast.Starred) for e in node.test.elts)
+                ):
+                    self._emit(
+                        kind="VACUOUS_ASSERTION_OR_SKIP",
+                        severity="ERROR",
+                        line=node.lineno,
+                        message=(
+                            "assert on a non-empty tuple is always true; write "
+                            "assert condition, message without the parentheses."
+                        ),
+                        details={"variant": "tuple_assert", "test": fn.name},
+                    )
+            elsewhere = {key for j, keys in enumerate(asserted) if j != idx for key in keys}
+            self._check_conditional_skips(fn, elsewhere)
+            self._check_returned_verdict(fn, verdict_helpers)
+
+    def _is_fixture(self, fn: _FunctionNode) -> bool:
+        return any(
+            _call_leaf_name(d.func if isinstance(d, ast.Call) else d) == "fixture"
+            for d in fn.decorator_list
+        )
+
+    def _check_conditional_skips(self, fn: _FunctionNode, asserted: set[str]) -> None:
+        stack: list[tuple[ast.AST, tuple[str, ...]]] = [(s, ()) for s in reversed(fn.body)]
+        while stack:
+            node, guards = stack.pop()
+            if isinstance(node, _NESTED_SCOPES):
+                continue
+            if isinstance(node, ast.If):
+                tested = tuple(self._existence_keys(ast.walk(node.test)))
+                fresh = tuple(k for k in tested if k not in asserted)
+                stack.extend((s, guards + fresh) for s in node.body)
+                # A plain else after a bare existence test is the same guard, inverted.
+                is_elif = len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If)
+                inverted = bool(self._existence_keys([node.test])) and not is_elif
+                stack.extend((s, guards + fresh if inverted else guards) for s in node.orelse)
+                continue
+            if (
+                guards
+                and isinstance(node, ast.Call)
+                and self._matches(node.func, frozenset({"pytest.skip"})) is not None
+            ):
+                self._emit(
+                    kind="VACUOUS_ASSERTION_OR_SKIP",
+                    severity="ERROR",
+                    line=node.lineno,
+                    message=(
+                        f"{fn.name} skips on an existence check of agent artifact {guards[-1]} "
+                        f"that no other test asserts, so a missing submission is not a failure; "
+                        f"assert that the artifact exists."
+                    ),
+                    details={
+                        "variant": "conditional_skip",
+                        "test": fn.name,
+                        "artifact": guards[-1],
+                    },
+                )
+            stack.extend((child, guards) for child in ast.iter_child_nodes(node))
+
+    def _existence_keys(self, nodes: Iterable[ast.AST]) -> list[str]:
+        """Identify agent paths whose existence is tested by calls among ``nodes``."""
+        keys: list[str] = []
+        for node in nodes:
+            if not isinstance(node, ast.Call):
+                continue
+            target: ast.expr | None = None
+            if self._matches(node.func, _EXISTENCE_FUNCS) is not None:
+                target = _call_argument(node, 0, ("path", "s"))
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in _EXISTENCE_METHODS:
+                target = node.func.value
+            if target is None:
+                continue
+            provenance, path = self._path_provenance(target)
+            if provenance == "agent":
+                keys.append(repr(path) if path is not None else _unparse(target))
+        return keys
+
+    def _asserted_paths(self, fn: _FunctionNode) -> set[str]:
+        """Collect agent paths that top-level asserts in ``fn`` require to exist."""
+        stack: list[ast.AST] = []
+        for stmt in fn.body:
+            if isinstance(stmt, ast.Assert):
+                stack.append(stmt.test)
+            elif (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and _call_leaf_name(stmt.value.func) == "assertTrue"
+            ):
+                stack.extend(stmt.value.args[:1])
+        required: list[ast.AST] = []
+        while stack:
+            node = stack.pop()
+            if (
+                (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not))
+                or (isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or))
+                or (isinstance(node, ast.Tuple) and node.elts)
+            ):
+                continue
+            required.append(node)
+            stack.extend(ast.iter_child_nodes(node))
+        return set(self._existence_keys(required))
+
+    def _collect_verdict_helpers(self, tree: ast.Module) -> set[str]:
+        """Names of module functions that can fail a test, directly or through a call."""
+        helpers: set[str] = set()
+        callers: dict[str, set[str]] = {}
+        for fn in ast.walk(tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in _walk_own_body(fn):
+                if self._is_verdict_node(node):
+                    helpers.add(fn.name)
+                elif isinstance(node, ast.Call):
+                    callee = _call_leaf_name(node.func)
+                    if callee is not None:
+                        callers.setdefault(callee, set()).add(fn.name)
+        pending = list(helpers)
+        while pending:
+            for caller in callers.get(pending.pop(), set()) - helpers:
+                helpers.add(caller)
+                pending.append(caller)
+        return helpers
+
+    def _is_verdict_node(self, node: ast.AST) -> bool:
+        if isinstance(node, (ast.Assert, ast.Raise)):
+            return True
+        if not isinstance(node, ast.Call):
+            return False
+        if self._matches(node.func, _VERDICT_PYTEST_CALLS) is not None:
+            return True
+        leaf = (_call_leaf_name(node.func) or "").lstrip("_")
+        if isinstance(node.func, ast.Attribute):
+            # subprocess.check_output() is not an assertion helper.
+            if self._subprocess_call_kind(node) is not None:
+                return False
+            if leaf == "fail":
+                return True
+        return leaf.startswith(_VERDICT_HELPER_PREFIXES)
+
+    def _check_returned_verdict(self, fn: _FunctionNode, helpers: set[str]) -> None:
+        if _has_non_pytest_decorator(fn):
+            return
+        returns_verdict = False
+        for node in _walk_own_body(fn):
+            if self._is_verdict_node(node) or (
+                isinstance(node, ast.Call) and _call_leaf_name(node.func) in helpers
+            ):
+                return
+            if isinstance(node, ast.Return) and (
+                isinstance(node.value, (ast.Compare, ast.BoolOp))
+                or (isinstance(node.value, ast.Constant) and isinstance(node.value.value, bool))
+            ):
+                returns_verdict = True
+        if returns_verdict:
+            self._emit(
+                kind="VACUOUS_ASSERTION_OR_SKIP",
+                severity="ERROR",
+                line=fn.lineno,
+                message=(
+                    f"{fn.name} returns its verdict without asserting anything; pytest ignores "
+                    f"return values, so the test cannot fail on a wrong answer."
+                ),
+                details={"variant": "return_verdict", "test": fn.name},
+            )
+
+
+_PYTEST_DECORATOR_ROOTS: frozenset[str] = frozenset({"pytest", "mark"})
+_PYTEST_DECORATOR_LEAVES: frozenset[str] = frozenset(
+    {
+        "parametrize",
+        "filterwarnings",
+        "usefixtures",
+        "skip",
+        "skipif",
+        "xfail",
+        "timeout",
+    }
+)
+
+
+def _has_non_pytest_decorator(fn: _FunctionNode) -> bool:
+    """Return True if ``fn`` carries a non-pytest decorator that consumes its return value."""
+    for dec in fn.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        if isinstance(target, ast.Name):
+            if target.id in {"staticmethod", "classmethod"} | _PYTEST_DECORATOR_LEAVES:
+                continue
+            return True
+        if isinstance(target, ast.Attribute):
+            cur: ast.expr = target
+            while isinstance(cur, ast.Attribute):
+                cur = cur.value
+            if isinstance(cur, ast.Name) and cur.id in _PYTEST_DECORATOR_ROOTS:
+                continue
+            return True
+        return True
+    return False
+
+
+_NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+
+
+def _iter_test_functions(tree: ast.Module) -> Iterator[_FunctionNode]:
+    """Yield ``test_*`` functions at module or class level, including under if/try blocks."""
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_"):
+                yield node
+            continue
+        stack.extend(
+            child
+            for child in reversed(list(ast.iter_child_nodes(node)))
+            if isinstance(child, (ast.stmt, ast.ExceptHandler, ast.match_case))
+        )
+
+
+def _walk_own_body(fn: _FunctionNode) -> Iterator[ast.AST]:
+    """Walk a function body without entering nested functions, classes, or lambdas."""
+    stack: list[ast.AST] = list(reversed(fn.body))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, _NESTED_SCOPES):
+            continue
+        yield node
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def _unparse(expr: ast.expr) -> str:
+    try:
+        return ast.unparse(expr)
+    except RecursionError:
+        return f"<expression at {expr.lineno}:{expr.col_offset}>"
+
+
+def _call_argument(call: ast.Call, index: int, keywords: Sequence[str]) -> ast.expr | None:
+    if len(call.args) > index:
+        if any(isinstance(arg, ast.Starred) for arg in call.args[: index + 1]):
+            return None
+        return call.args[index]
+    return next((kw.value for kw in call.keywords if kw.arg and kw.arg in keywords), None)
+
+
+def _has_bool_keyword(call: ast.Call, arg_name: str, expected: bool) -> bool:
+    return any(
+        kw.arg == arg_name and isinstance(kw.value, ast.Constant) and kw.value.value is expected
+        for kw in call.keywords
+    )
+
+
+def _container_items(expr: ast.expr) -> list[ast.expr]:
+    """Return elements of list/tuple literals, looking through ``+`` between lists."""
+    items: list[ast.expr] = []
+    stack: list[ast.expr] = [expr]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            items.extend(node.elts)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            stack += [node.right, node.left]
+    return items
+
+
+def _normalize_posix(path: str) -> str:
+    norm = posixpath.normpath(path)
+    return "/" + norm.lstrip("/") if norm.startswith("/") else norm
+
+
+def _normalize_agent_roots(roots: Sequence[str]) -> tuple[str, ...]:
+    stripped = (root.strip() for root in roots)
+    normalized = (_normalize_posix(root) for root in stripped if root)
+    return tuple(dict.fromkeys(root for root in normalized if root != "/"))
+
+
+def _is_under(path: str, root: str) -> bool:
+    return path == root or path.startswith(root + "/")
+
+
+def _clip_path(text: str, exact: bool = True) -> _PathInfo:
+    if len(text) > _MAX_PATH_TEXT:
+        return _PathInfo(text[:_MAX_PATH_TEXT], exact=False)
+    return _PathInfo(text, exact=exact)
+
+
+def _join_paths(left: _PathInfo | None, right: _PathInfo | None) -> _PathInfo | None:
+    """Join like ``PurePosixPath``: an absolute right operand replaces the left one."""
+    if right is not None and (right.file_derived or right.text.startswith("/")):
+        return right
+    if left is None or left.file_derived or not left.exact:
+        return left
+    base = left.text or "."
+    if not base.endswith("/"):
+        base += "/"
+    if right is None:
+        return _clip_path(base, exact=False)
+    return _clip_path(base + right.text, exact=right.exact)
+
+
+def _concat_paths(left: _PathInfo | None, right: _PathInfo | None) -> _PathInfo | None:
+    if left is None or left.file_derived or not left.exact:
+        return left
+    if not left.text:
+        return right
+    if right is None or right.file_derived:
+        return _PathInfo(left.text, exact=False)
+    return _clip_path(left.text + right.text, exact=right.exact)
+
+
+def _parent_path(info: _PathInfo | None) -> _PathInfo | None:
+    if info is None or info.file_derived:
+        return info
+    if info.exact:
+        return _PathInfo(_normalize_posix(_normalize_posix(info.text) + "/.."))
+    if not info.text:
+        return None
+    return _PathInfo(_normalize_posix(info.text[: info.text.rfind("/") + 1]))
+
+
+def _template_prefix(expr: ast.expr, marker: str) -> _PathInfo | None:
+    """Return the constant text before the first placeholder of a format string."""
+    if not (isinstance(expr, ast.Constant) and isinstance(expr.value, str)):
+        return None
+    return _clip_path(expr.value.partition(marker)[0], exact=False)
+
+
+def _resolve_excluded(entries: Sequence[Path], *, base: Path) -> frozenset[Path]:
+    # Joining an absolute entry onto base yields the entry itself.
+    return frozenset(
+        candidate.resolve() for entry in entries for candidate in (base / entry, Path(entry))
+    )
 
 
 def _has_non_none_keyword(call: ast.Call, arg_name: str) -> bool:
