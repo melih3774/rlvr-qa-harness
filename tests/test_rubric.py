@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
+from collections.abc import Mapping, Sequence
+from decimal import Decimal
 
 import pytest
 
 from rlvr_qa_harness.rubric import (
     CriterionSpec,
+    RubricAuditReport,
+    RubricFinding,
     SlipCase,
     audit_fault_matrix,
     evaluate_callable_rubric,
     load_rubric_matrix_spec,
+    loads_rubric_json,
 )
 
 
@@ -193,3 +199,433 @@ def test_invalid_zero_and_infinite_weights_avoid_zero_division_and_nan_json() ->
     assert math.isfinite(report.golden_score)
     serialized = json.dumps(report.to_dict(), allow_nan=False)
     assert '"INVALID_WEIGHT"' in serialized
+
+
+def _audit(
+    criteria: Sequence[CriterionSpec],
+    failures: Mapping[str, Sequence[str]],
+    *,
+    slips: Sequence[SlipCase] = (),
+    golden_failed: Sequence[str] = (),
+    noop_passed: Sequence[str] | None = None,
+    ignore_rules: Sequence[str] = (),
+) -> RubricAuditReport:
+    """Audit a matrix given as ``slip_id -> failing criterion IDs``."""
+    ids = [c.id for c in criteria]
+    report = audit_fault_matrix(
+        criteria,
+        {cid: cid not in golden_failed for cid in ids},
+        {sid: {cid: cid not in failing for cid in ids} for sid, failing in failures.items()},
+        slips=slips,
+        noop_verdicts=None if noop_passed is None else {cid: cid in noop_passed for cid in ids},
+        ignore_rules=ignore_rules,
+    )
+    json.dumps(report.to_dict(), allow_nan=False)
+    return report
+
+
+def _umbrella_audit(
+    signatures: Mapping[str, str],
+    depends_on: Mapping[str, tuple[str, ...]] | None = None,
+) -> RubricAuditReport:
+    """Audit unit-weight criteria given as ``criterion_id -> one character per failing slip``."""
+    deps = depends_on or {}
+    criteria = [CriterionSpec(cid, 1.0, depends_on=deps.get(cid, ())) for cid in signatures]
+    slip_ids = sorted(set("".join(signatures.values())))
+    return _audit(
+        criteria,
+        {sid: [cid for cid, sig in signatures.items() if sid in sig] for sid in slip_ids},
+    )
+
+
+def _of_kind(report: RubricAuditReport, kind: str) -> list[RubricFinding]:
+    return [f for f in report.findings if f.kind == kind]
+
+
+def test_loads_rubric_json_keeps_exact_numbers() -> None:
+    raw = loads_rubric_json('{"a": 0.1, "b": 3, "c": 1e2}')
+    assert raw == {"a": Decimal("0.1"), "b": 3, "c": Decimal("1e2")}
+    assert isinstance(raw["a"], Decimal)
+    assert isinstance(raw["b"], int)
+
+
+@pytest.mark.parametrize(
+    ("text", "match"),
+    [
+        ('{"golden": {}, "golden": {}}', "duplicate key 'golden'"),
+        ('{"golden": {"c1": true, "c1": false}}', "duplicate key 'c1'"),
+        ('{"criteria": [{"weight": NaN}]}', "constant NaN"),
+        ('{"x": Infinity}', "constant Infinity"),
+        ('{"x": -Infinity}', "constant -Infinity"),
+        ("[1, 2]", "root must be an object"),
+        ('{"x": 1e99999999999999999999}', "exponent range"),
+        ("{", "Expecting"),
+    ],
+)
+def test_loads_rubric_json_rejects_ambiguous_input(text: str, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        loads_rubric_json(text)
+
+
+def test_numeric_fields_accept_decimal_and_reject_bool() -> None:
+    crit = CriterionSpec.from_dict({"id": "c", "weight": Decimal("0.1")})
+    assert crit.weight == 0.1
+    assert isinstance(crit.weight, float)
+    with pytest.raises(ValueError, match="weight"):
+        CriterionSpec.from_dict({"id": "c", "weight": True})
+    for field in ("min_expected_point_loss", "max_expected_point_loss"):
+        with pytest.raises(ValueError, match=field):
+            SlipCase.from_dict({"id": "s", field: True})
+        with pytest.raises(ValueError, match=field):
+            _audit([CriterionSpec("c", 1.0)], {}, slips=[SlipCase("s", **{field: True})])
+    with pytest.raises(ValueError, match="weight"):
+        _audit([CriterionSpec("c", True)], {})
+
+
+def test_audit_accepts_decimal_and_int_values_from_direct_constructors() -> None:
+    criteria = [
+        CriterionSpec("a", Decimal("0.1")),  # type: ignore[arg-type]
+        CriterionSpec("b", Decimal("0.2")),  # type: ignore[arg-type]
+        CriterionSpec("c", 1),
+    ]
+    slip = SlipCase("s", max_expected_point_loss=Decimal("0.2"))  # type: ignore[arg-type]
+    report = _audit(criteria, {"s": ["a", "b"]}, slips=[slip])
+    assert report.total_weight == 1.3
+    assert _of_kind(report, "CASCADE_DOUBLE_CHARGE")[0].details["max_expected_point_loss"] == 0.2
+
+
+@pytest.mark.parametrize("weight", ["NaN", "sNaN", "Infinity", "1e999999999", "1e-999999999"])
+def test_unrepresentable_decimal_weight_is_invalid(weight: str) -> None:
+    criteria = [
+        CriterionSpec("bad", Decimal(weight)),  # type: ignore[arg-type]
+        CriterionSpec("ok", 1.0),
+    ]
+    report = _audit(criteria, {"s": ["ok"]})
+    assert [f.subject for f in _of_kind(report, "INVALID_WEIGHT")] == ["bad"]
+    assert report.total_weight == 1.0
+
+
+def test_decimal_boundaries_have_no_float_drift() -> None:
+    assert 0.1 + 0.2 > 0.3
+    slip = SlipCase("s", max_expected_point_loss=0.3, min_expected_point_loss=0.3)
+    criteria = [CriterionSpec("a", 0.1), CriterionSpec("b", 0.2), CriterionSpec("c", 0.7)]
+    text = json.dumps(
+        {
+            "criteria": [c.to_dict() for c in criteria],
+            "golden": {"a": True, "b": True, "c": True},
+            "slips": [slip.to_dict()],
+            "slip_verdicts": {"s": {"a": False, "b": False, "c": True}},
+        }
+    )
+    for raw in (json.loads(text), loads_rubric_json(text)):
+        loaded, golden, verdicts, slips, _ = load_rubric_matrix_spec(raw)
+        assert loaded == tuple(criteria)
+        assert slips == (slip,)
+        report = audit_fault_matrix(loaded, golden, verdicts, slips=slips)
+        assert report.slip_summaries[0].point_loss == 0.3
+        assert report.total_weight == 1.0
+        assert not _of_kind(report, "CASCADE_DOUBLE_CHARGE")
+        assert not _of_kind(report, "UNDERPENALIZED_SLIP")
+
+    # A difference far below the old 1e-9 tolerance is now visible.
+    tight = SlipCase("s", max_expected_point_loss=0.2999999999999)
+    assert _of_kind(_audit(criteria, {"s": ["a", "b"]}, slips=[tight]), "CASCADE_DOUBLE_CHARGE")
+
+
+def test_noop_ratio_and_cascade_multiplier_boundaries_are_exact() -> None:
+    criteria = [CriterionSpec(cid, 0.1) for cid in "abcdefghij"]
+    assert not _of_kind(_audit(criteria, {}, noop_passed=["a", "b"]), "NOOP_INFLATION")
+    assert _of_kind(_audit(criteria, {}, noop_passed=["a", "b", "c"]), "NOOP_INFLATION")
+
+    weighted = [CriterionSpec("root", 0.15), CriterionSpec("x", 0.1), CriterionSpec("y", 0.05)]
+    slips = [SlipCase("s", root_criteria=("root",))]
+    at_limit = _audit(weighted, {"s": ["root", "x", "y"]}, slips=slips)
+    assert not _of_kind(at_limit, "CASCADE_DOUBLE_CHARGE")
+    weighted[2] = CriterionSpec("y", 0.0500000000001)
+    over_limit = _audit(weighted, {"s": ["root", "x", "y"]}, slips=slips)
+    assert _of_kind(over_limit, "CASCADE_DOUBLE_CHARGE")
+
+
+def test_min_expected_point_loss_round_trip_and_positional_compatibility() -> None:
+    slip = SlipCase.from_dict({"id": "s", "min_expected_point_loss": 2})
+    assert slip.min_expected_point_loss == 2.0
+    assert slip.to_dict()["min_expected_point_loss"] == 2.0
+    assert SlipCase.from_dict(slip.to_dict()) == slip
+    assert SlipCase.from_dict({"id": "s"}).min_expected_point_loss is None
+    assert SlipCase("s", "d", ("c",), 1.0, ("wb",)).mutated_artifacts == ("wb",)
+
+
+@pytest.mark.parametrize(
+    ("deps", "cycles"),
+    [
+        ({"a": ("a",)}, [["a"]]),
+        ({"a": ("b",), "b": ("a",)}, [["a", "b"]]),
+        ({"a": ("b",), "b": ("c",), "c": ("a",)}, [["a", "b", "c"]]),
+        ({"a": ("b",), "b": ("c",), "c": ("b",)}, [["b", "c"]]),
+        ({"a": ("b", "b"), "b": ("a", "a")}, [["a", "b"]]),
+        ({"a": ("b", "c"), "b": ("a",), "c": ("a",)}, [["a", "b"], ["a", "c"]]),
+        ({"a": ("b", "c"), "b": ("d",), "c": ("d",), "d": ()}, []),
+    ],
+)
+def test_dependency_cycles(deps: dict[str, tuple[str, ...]], cycles: list[list[str]]) -> None:
+    criteria = [CriterionSpec(cid, 1.0, depends_on=dep) for cid, dep in deps.items()]
+    found = _of_kind(_audit(criteria, {}), "DEPENDENCY_CYCLE")
+    assert [f.details["cycle"] for f in found] == cycles
+    assert [f.subject for f in found] == ["->".join(c) for c in cycles]
+    assert all(f.severity == "ERROR" for f in found)
+
+
+def test_long_dependency_chain_does_not_recurse() -> None:
+    size = 5000
+    chain = [
+        CriterionSpec(f"c{i}", 1.0, depends_on=(f"c{i + 1}",) if i + 1 < size else ())
+        for i in range(size)
+    ]
+    assert _audit(chain, {}).findings == ()
+    chain[-1] = CriterionSpec(f"c{size - 1}", 1.0, depends_on=("c0",))
+    assert len(_of_kind(_audit(chain, {}), "DEPENDENCY_CYCLE")[0].details["cycle"]) == size
+
+
+def test_golden_fail_suppresses_slip_matrix_findings() -> None:
+    criteria = [
+        CriterionSpec("a", 1.0, artifact="wb"),
+        CriterionSpec("b", 1.0),
+        CriterionSpec("c", 1.0),
+        CriterionSpec("dead", 1.0),
+        CriterionSpec("memo", 1.0, artifact="memo", depends_on=("a",)),
+        CriterionSpec("zero", 0.0, depends_on=("zero",)),
+    ]
+    failures = {"blind": [], "wide": ["a", "b", "c"], "narrow": ["c"], "partial": ["b"]}
+    slips = [
+        SlipCase("wide", root_criteria=("a", "dead"), mutated_artifacts=("wb",)),
+        SlipCase("narrow", min_expected_point_loss=5.0, max_expected_point_loss=1.0),
+    ]
+    healthy = _audit(criteria, failures, slips=slips, noop_passed=["a", "b"])
+    suppressed = {
+        "BLIND_SPOT",
+        "ROOT_CRITERION_UNTRIGGERED",
+        "UNDERPENALIZED_SLIP",
+        "ARTIFACT_DESYNC",
+        "DEAD_CRITERION",
+        "IMPLIED_CRITERION",
+        "CONTRADICTORY_LOSS_BOUNDS",
+    }
+    assert suppressed <= {f.kind for f in healthy.findings}
+
+    broken = _audit(criteria, failures, slips=slips, noop_passed=["a", "b"], golden_failed=["dead"])
+    assert [f.kind for f in broken.findings] == [
+        "INVALID_WEIGHT",
+        "DEPENDENCY_CYCLE",
+        "GOLDEN_FAIL",
+        "NOOP_INFLATION",
+    ]
+    assert broken.golden_score == 4.0
+    assert broken.slip_summaries == healthy.slip_summaries
+    assert broken.matrix_rank == healthy.matrix_rank == 3
+    assert broken.max_slip_loss == 3.0
+
+
+def test_golden_fail_suppresses_cascade_and_duplicate_noise() -> None:
+    criteria = [CriterionSpec(cid, 1.0) for cid in "abc"]
+    failures = {"s": ["a", "b", "c"]}
+    kinds = {f.kind for f in _audit(criteria, failures).findings}
+    assert kinds == {"CASCADE_DOUBLE_CHARGE", "DUPLICATE_CRITERION"}
+    broken = _audit(criteria, failures, golden_failed=["a"])
+    assert [f.kind for f in broken.findings] == ["GOLDEN_FAIL"]
+
+
+def test_root_criterion_untriggered() -> None:
+    criteria = [CriterionSpec(cid, 1.0) for cid in "abc"]
+    slips = [SlipCase("s", root_criteria=("a", "b"))]
+    report = _audit(criteria, {"s": ["b", "c"]}, slips=slips)
+    (finding,) = _of_kind(report, "ROOT_CRITERION_UNTRIGGERED")
+    assert (finding.severity, finding.subject) == ("ERROR", "s")
+    assert finding.details == {
+        "root_criteria": ["a", "b"],
+        "untriggered_roots": ["a"],
+        "failing_criteria": ["b", "c"],
+    }
+
+    triggered = _audit(criteria, {"s": ["a", "b"]}, slips=slips)
+    assert not _of_kind(triggered, "ROOT_CRITERION_UNTRIGGERED")
+    blind = _audit(criteria, {"s": []}, slips=slips)
+    assert _of_kind(blind, "BLIND_SPOT")
+    assert not _of_kind(blind, "ROOT_CRITERION_UNTRIGGERED")
+
+
+def test_underpenalized_slip() -> None:
+    criteria = [CriterionSpec("a", 1.0), CriterionSpec("b", 9.0)]
+    slips = [SlipCase("s", min_expected_point_loss=2.5)]
+    (finding,) = _of_kind(_audit(criteria, {"s": ["a"]}, slips=slips), "UNDERPENALIZED_SLIP")
+    assert (finding.severity, finding.subject) == ("ERROR", "s")
+    assert finding.details == {
+        "point_loss": 1.0,
+        "min_expected_point_loss": 2.5,
+        "failing_criteria": ["a"],
+    }
+
+    at_bound = [SlipCase("s", min_expected_point_loss=1.0)]
+    assert not _of_kind(_audit(criteria, {"s": ["a"]}, slips=at_bound), "UNDERPENALIZED_SLIP")
+    assert not _of_kind(_audit(criteria, {"s": []}, slips=slips), "UNDERPENALIZED_SLIP")
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "reason"),
+    [
+        (-1.0, None, "negative"),
+        (None, -1.0, "negative"),
+        (math.inf, None, "not finite"),
+        (None, math.nan, "not finite"),
+        (3.0, 2.0, "exceeds max_expected_point_loss"),
+        (10.5, None, "exceeds total weight"),
+        (10.0, 10.0, None),
+        (0.0, 0.0, None),
+        (None, 50.0, None),
+    ],
+)
+def test_per_slip_loss_bound_validity(
+    low: float | None, high: float | None, reason: str | None
+) -> None:
+    criteria = [CriterionSpec("a", 4.0), CriterionSpec("b", 6.0)]
+    slip = SlipCase("s", min_expected_point_loss=low, max_expected_point_loss=high)
+    # Bounds are checked even when the slip has no verdict row.
+    found = _of_kind(_audit(criteria, {}, slips=[slip]), "CONTRADICTORY_LOSS_BOUNDS")
+    assert [f.subject for f in found] == ([] if reason is None else ["s"])
+    assert all(reason is not None and reason in f.message for f in found)
+
+
+def test_total_weight_bound_is_skipped_when_a_weight_is_invalid() -> None:
+    criteria = [CriterionSpec("a", 4.0), CriterionSpec("b", 0.0)]
+    slip = SlipCase("s", min_expected_point_loss=5.0)
+    assert not _of_kind(_audit(criteria, {}, slips=[slip]), "CONTRADICTORY_LOSS_BOUNDS")
+
+
+def test_pairwise_loss_bounds() -> None:
+    criteria = [CriterionSpec(cid, 2.0) for cid in "abc"]
+    slips = [
+        SlipCase("wide", max_expected_point_loss=1.0),
+        SlipCase("narrow", min_expected_point_loss=2.0),
+    ]
+    report = _audit(criteria, {"wide": ["a", "b"], "narrow": ["a"]}, slips=slips)
+    (finding,) = _of_kind(report, "CONTRADICTORY_LOSS_BOUNDS")
+    assert (finding.severity, finding.subject) == ("ERROR", "narrow,wide")
+    assert finding.details["slips"] == ["narrow", "wide"]
+
+    equal = _audit(criteria, {"wide": ["a"], "narrow": ["a"]}, slips=slips)
+    assert len(_of_kind(equal, "CONTRADICTORY_LOSS_BOUNDS")) == 1
+
+    # The reverse inclusion, disjoint failures, and a missing row are all satisfiable.
+    for failures in (
+        {"wide": ["a"], "narrow": ["a", "b"]},
+        {"wide": ["b"], "narrow": ["a"]},
+        {"narrow": ["a"]},
+    ):
+        assert not _of_kind(_audit(criteria, failures, slips=slips), "CONTRADICTORY_LOSS_BOUNDS")
+
+    consistent = [slips[0], SlipCase("narrow", min_expected_point_loss=1.0)]
+    report = _audit(criteria, {"wide": ["a", "b"], "narrow": ["a"]}, slips=consistent)
+    assert not _of_kind(report, "CONTRADICTORY_LOSS_BOUNDS")
+
+
+def test_slip_with_invalid_bounds_is_excluded_from_pairwise_check() -> None:
+    criteria = [CriterionSpec(cid, 2.0) for cid in "ab"]
+    slips = [
+        SlipCase("bad", min_expected_point_loss=3.0, max_expected_point_loss=1.0),
+        SlipCase("other", min_expected_point_loss=2.0),
+    ]
+    report = _audit(criteria, {"bad": ["a"], "other": ["a"]}, slips=slips)
+    assert [f.subject for f in _of_kind(report, "CONTRADICTORY_LOSS_BOUNDS")] == ["bad"]
+
+
+def test_umbrella_overlap_reports_witnesses_and_suppresses_implications() -> None:
+    report = _umbrella_audit({"x": "12", "total": "123", "y": "23", "sub": "1"})
+    (finding,) = _of_kind(report, "UMBRELLA_OVERLAP")
+    assert (finding.severity, finding.subject) == ("INFO", "total")
+    assert finding.details == {
+        "components": ["x", "y"],
+        "witness_slips": {"x": ["1"], "y": ["3"]},
+        "umbrella_slips": ["1", "2", "3"],
+    }
+    # Every "-> total" line is folded into the umbrella; the unrelated one remains.
+    assert [f.subject for f in _of_kind(report, "IMPLIED_CRITERION")] == ["sub->x"]
+
+
+def test_umbrella_prunes_candidate_made_redundant_by_later_picks() -> None:
+    # Greedy takes "mid" first, then needs both "lo" and "hi", which cover "mid" together.
+    report = _umbrella_audit({"mid": "2345", "lo": "123", "hi": "456", "total": "123456"})
+    (finding,) = _of_kind(report, "UMBRELLA_OVERLAP")
+    assert finding.details["components"] == ["lo", "hi"]
+    assert finding.details["witness_slips"] == {"lo": ["1", "2", "3"], "hi": ["4", "5", "6"]}
+
+
+def test_umbrella_requires_full_cover_by_distinct_proper_subsets() -> None:
+    for signatures in (
+        {"x": "1", "total": "123", "y": "2"},
+        {"x": "123", "total": "123"},
+        {"x": "124", "total": "123", "y": "3"},
+    ):
+        report = _umbrella_audit(signatures)
+        assert "total" not in [f.subject for f in _of_kind(report, "UMBRELLA_OVERLAP")]
+    partial = _umbrella_audit({"x": "1", "total": "123", "y": "2"})
+    implied = [f.subject for f in _of_kind(partial, "IMPLIED_CRITERION")]
+    assert implied == ["x->total", "y->total"]
+
+
+def test_umbrella_excludes_transitive_ancestors() -> None:
+    signatures = {"x": "1", "mid": "4", "y": "2", "total": "12"}
+    assert _of_kind(_umbrella_audit(signatures), "UMBRELLA_OVERLAP")
+    linked = _umbrella_audit(signatures, {"total": ("mid",), "mid": ("x",)})
+    assert not _of_kind(linked, "UMBRELLA_OVERLAP")
+    cyclic = _umbrella_audit(signatures, {"total": ("mid",), "mid": ("total",)})
+    assert _of_kind(cyclic, "UMBRELLA_OVERLAP")
+
+
+def test_umbrella_deduplicates_identical_masks() -> None:
+    report = _umbrella_audit({"x": "1", "x_copy": "1", "y": "2", "total": "12"})
+    (finding,) = _of_kind(report, "UMBRELLA_OVERLAP")
+    assert finding.details["components"] == ["x", "y"]
+    assert not _of_kind(report, "IMPLIED_CRITERION")
+
+
+def test_umbrella_witnesses_are_private_for_every_small_matrix() -> None:
+    subsets = ["1", "2", "3", "12", "13", "23"]
+    for size in range(1, 5):
+        for combo in itertools.combinations(subsets, size):
+            signatures = {f"c{i}": sig for i, sig in enumerate(combo)}
+            report = _umbrella_audit({**signatures, "total": "123"})
+            found = [f for f in _of_kind(report, "UMBRELLA_OVERLAP") if f.subject == "total"]
+            assert bool(found) == (set("".join(combo)) == set("123"))
+            for finding in found:
+                components = finding.details["components"]
+                assert len(components) >= 2
+                assert set("".join(signatures[c] for c in components)) == set("123")
+                for cid in components:
+                    others = "".join(signatures[c] for c in components if c != cid)
+                    witnesses = finding.details["witness_slips"][cid]
+                    assert witnesses == sorted(set(signatures[cid]) - set(others))
+                    assert witnesses
+
+
+def test_ignore_rules_filters_findings_and_passed() -> None:
+    criteria = [CriterionSpec("a", 1.0), CriterionSpec("b", 1.0)]
+    failures = {"blind": [], "s": ["a"]}
+    assert not _audit(criteria, failures).passed
+    report = _audit(criteria, failures, ignore_rules=["blind_spot"])
+    assert report.passed
+    assert [f.kind for f in report.findings] == ["DEAD_CRITERION"]
+    assert _audit(criteria, failures, ignore_rules=["Blind_Spot, dead_criterion"]).findings == ()
+
+    called = evaluate_callable_rubric(
+        [CriterionSpec("positive", 1.0)],
+        {"positive": lambda n: n > 0},
+        1,
+        {"missed": 2},
+        ignore_rules=("BLIND_SPOT", "DEAD_CRITERION"),
+    )
+    assert called.findings == ()
+
+
+def test_ignoring_umbrella_does_not_restore_implied_findings() -> None:
+    criteria = [CriterionSpec(cid, 1.0) for cid in ("x", "y", "total")]
+    failures = {"1": ["x", "total"], "2": ["y", "total"]}
+    assert _audit(criteria, failures, ignore_rules=["UMBRELLA_OVERLAP"]).findings == ()

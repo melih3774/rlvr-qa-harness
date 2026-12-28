@@ -3,16 +3,37 @@
 Analyzes binary ``[slip x criterion]`` evaluation matrices to catch structural grading flaws
 before benchmark deployment: failing golden baselines, inflated noop scores, zero-loss blind
 spots, unexercised dead criteria, duplicate failure signatures, double-charging error cascades,
-and cross-artifact desynchronization.
+cross-artifact desynchronization, dependency cycles, contradictory loss bounds, and umbrella
+criteria that restate the union of narrower ones.
+
+Score and loss thresholds are compared as exact ``Fraction`` values; report fields stay ``float``.
 """
 
 from __future__ import annotations
 
+import json
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from typing import Any, Literal, TypeVar
+
+from ._suppress import normalize_rule_ids
+
+__all__ = [
+    "CriterionSpec",
+    "FindingSeverity",
+    "RubricAuditReport",
+    "RubricFinding",
+    "RubricIssueKind",
+    "SlipCase",
+    "SlipScoreSummary",
+    "audit_fault_matrix",
+    "evaluate_callable_rubric",
+    "load_rubric_matrix_spec",
+    "loads_rubric_json",
+]
 
 T = TypeVar("T")
 
@@ -27,6 +48,11 @@ RubricIssueKind = Literal[
     "CASCADE_DOUBLE_CHARGE",
     "ARTIFACT_DESYNC",
     "INVALID_WEIGHT",
+    "DEPENDENCY_CYCLE",
+    "ROOT_CRITERION_UNTRIGGERED",
+    "UNDERPENALIZED_SLIP",
+    "CONTRADICTORY_LOSS_BOUNDS",
+    "UMBRELLA_OVERLAP",
 ]
 
 
@@ -72,6 +98,7 @@ class SlipCase:
     root_criteria: tuple[str, ...] = ()
     max_expected_point_loss: float | None = None
     mutated_artifacts: tuple[str, ...] = ()
+    min_expected_point_loss: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -80,6 +107,7 @@ class SlipCase:
             "root_criteria": list(self.root_criteria),
             "max_expected_point_loss": self.max_expected_point_loss,
             "mutated_artifacts": list(self.mutated_artifacts),
+            "min_expected_point_loss": self.min_expected_point_loss,
         }
 
     @classmethod
@@ -90,18 +118,17 @@ class SlipCase:
         raw_arts = data.get("mutated_artifacts", ())
         if isinstance(raw_arts, (str, bytes)) or not isinstance(raw_arts, Sequence):
             raise ValueError("SlipCase.mutated_artifacts must be a sequence of artifact names")
-        max_loss_raw = data.get("max_expected_point_loss")
-        max_loss = (
-            None
-            if max_loss_raw is None
-            else _req_number(max_loss_raw, "SlipCase.max_expected_point_loss")
-        )
         return cls(
             id=_req_str(data.get("id"), "SlipCase.id"),
             description=str(data.get("description", "")),
             root_criteria=tuple(_req_str(x, "SlipCase.root_criteria[]") for x in raw_roots),
-            max_expected_point_loss=max_loss,
+            max_expected_point_loss=_opt_number(
+                data.get("max_expected_point_loss"), "SlipCase.max_expected_point_loss"
+            ),
             mutated_artifacts=tuple(_req_str(x, "SlipCase.mutated_artifacts[]") for x in raw_arts),
+            min_expected_point_loss=_opt_number(
+                data.get("min_expected_point_loss"), "SlipCase.min_expected_point_loss"
+            ),
         )
 
 
@@ -192,48 +219,80 @@ def audit_fault_matrix(
     max_noop_ratio: float = 0.20,
     max_cascade_multiplier: float = 2.0,
     max_unscoped_failures: int = 2,
+    ignore_rules: Sequence[str] = (),
 ) -> RubricAuditReport:
-    """Audit a weighted rubric against golden, optional noop, and single-fault slip verdicts."""
+    """Audit a weighted rubric against golden, optional noop, and single-fault slip verdicts.
+
+    Findings come in a fixed order: ``INVALID_WEIGHT``, ``DEPENDENCY_CYCLE``, ``GOLDEN_FAIL``,
+    ``NOOP_INFLATION``, invalid per-slip loss bounds, per-slip findings in slip order
+    (``BLIND_SPOT`` alone, or ``ROOT_CRITERION_UNTRIGGERED``, ``UNDERPENALIZED_SLIP``,
+    ``CASCADE_DOUBLE_CHARGE``, ``ARTIFACT_DESYNC``), pairwise loss-bound contradictions,
+    ``DEAD_CRITERION``, ``DUPLICATE_CRITERION``/``IMPLIED_CRITERION``, ``UMBRELLA_OVERLAP``.
+
+    When the golden reference fails, every finding derived from the slip matrix is withheld,
+    because slip verdicts mean nothing against a broken baseline. Scores and rank are still
+    reported. ``ignore_rules`` drops finding kinds from the final report.
+    """
     if not criteria:
         raise ValueError("criteria sequence must be non-empty")
+    _check_number(max_noop_ratio, "max_noop_ratio")
+    _check_number(max_cascade_multiplier, "max_cascade_multiplier")
 
     crit_by_id: dict[str, CriterionSpec] = {}
     findings: list[RubricFinding] = []
-    total_weight = 0.0
+    # Exact weight per criterion; invalid weights contribute nothing to any score.
+    exact_weights: dict[str, Fraction] = {}
 
     for c in criteria:
         if c.id in crit_by_id:
             raise ValueError(f"duplicate criterion ID: {c.id!r}")
         crit_by_id[c.id] = c
-        if not math.isfinite(c.weight) or c.weight <= 0.0:
+        _check_number(c.weight, f"criterion {c.id!r} weight")
+        exact_weight = _exact(c.weight)
+        if exact_weight is None or exact_weight <= 0:
+            exact_weights[c.id] = Fraction(0)
             findings.append(
                 RubricFinding(
                     kind="INVALID_WEIGHT",
                     severity="ERROR",
                     subject=c.id,
                     message=f"Criterion {c.id!r} has non-positive or non-finite weight {c.weight}.",
-                    details={"weight": c.weight if math.isfinite(c.weight) else str(c.weight)},
+                    details={"weight": _json_number(c.weight)},
                 )
             )
         else:
-            total_weight += c.weight
+            exact_weights[c.id] = exact_weight
+
+    has_invalid_weight = bool(findings)
+    total_exact = sum(exact_weights.values(), Fraction(0))
+    total_weight = _as_float(total_exact)
 
     for c in criteria:
         for dep in c.depends_on:
             if dep not in crit_by_id:
                 raise ValueError(f"criterion {c.id!r} depends_on unknown criterion {dep!r}")
 
+    for cycle in _dependency_cycles(criteria, crit_by_id):
+        findings.append(
+            RubricFinding(
+                kind="DEPENDENCY_CYCLE",
+                severity="ERROR",
+                subject="->".join(cycle),
+                message=f"Criteria depend on each other in a cycle: {'->'.join(cycle)}.",
+                details={"cycle": cycle},
+            )
+        )
+
     crit_ids = tuple(c.id for c in criteria)
 
     # 1. Golden baseline check
-    golden_score = 0.0
+    golden_exact = Fraction(0)
     golden_failed: list[str] = []
     for c in criteria:
         if c.id not in golden_verdicts:
             raise KeyError(f"golden_verdicts missing criterion {c.id!r}")
         if _req_bool(golden_verdicts[c.id], f"golden_verdicts[{c.id}]"):
-            if math.isfinite(c.weight) and c.weight > 0.0:
-                golden_score += c.weight
+            golden_exact += exact_weights[c.id]
         else:
             golden_failed.append(c.id)
 
@@ -254,18 +313,18 @@ def audit_fault_matrix(
     # 2. Optional noop / trivial submission floor check
     noop_score: float | None = None
     if noop_verdicts is not None:
-        noop_acc = 0.0
+        noop_exact = Fraction(0)
         noop_passed: list[str] = []
         for c in criteria:
             if c.id not in noop_verdicts:
                 raise KeyError(f"noop_verdicts missing criterion {c.id!r}")
             if _req_bool(noop_verdicts[c.id], f"noop_verdicts[{c.id}]"):
-                if math.isfinite(c.weight) and c.weight > 0.0:
-                    noop_acc += c.weight
+                noop_exact += exact_weights[c.id]
                 noop_passed.append(c.id)
-        noop_score = noop_acc
-        noop_ratio = (noop_score / total_weight) if total_weight > 0 else 0.0
-        if noop_ratio > max_noop_ratio + 1e-12:
+        noop_score = _as_float(noop_exact)
+        noop_ratio_exact = noop_exact / total_exact if total_exact > 0 else Fraction(0)
+        noop_ratio = _as_float(noop_ratio_exact)
+        if _exceeds(noop_ratio_exact, max_noop_ratio):
             findings.append(
                 RubricFinding(
                     kind="NOOP_INFLATION",
@@ -291,12 +350,28 @@ def audit_fault_matrix(
         for rc in sc.root_criteria:
             if rc not in crit_by_id:
                 raise ValueError(f"SlipCase {sc.id!r} references unknown root criterion {rc!r}")
+        for bound_name, bound in (
+            ("min_expected_point_loss", sc.min_expected_point_loss),
+            ("max_expected_point_loss", sc.max_expected_point_loss),
+        ):
+            if bound is not None:
+                _check_number(bound, f"SlipCase {sc.id!r} {bound_name}")
         slip_meta_map[sc.id] = sc
 
     ordered_slip_ids: list[str] = [sc.id for sc in slips if sc.id in slip_verdicts]
     for sid in slip_verdicts:
         if sid not in slip_meta_map:
             ordered_slip_ids.append(sid)
+
+    consistent_bounds: list[SlipCase] = []
+    if not golden_failed:
+        loss_cap = total_exact if total_exact > 0 and not has_invalid_weight else None
+        for sc in slips:
+            bound_finding = _loss_bound_finding(sc, loss_cap)
+            if bound_finding is not None:
+                findings.append(bound_finding)
+            elif sc.id in slip_verdicts:
+                consistent_bounds.append(sc)
 
     # 3. Evaluate slip matrix, blind spots, double-charging cascades, and artifact desync
     fail_signatures: dict[str, set[str]] = {cid: set() for cid in crit_ids}
@@ -315,7 +390,7 @@ def audit_fault_matrix(
 
     for sid in ordered_slip_ids:
         verdict_map = slip_verdicts[sid]
-        earned = 0.0
+        earned_exact = Fraction(0)
         failing: list[str] = []
         row: list[int] = []
         for c in criteria:
@@ -323,8 +398,7 @@ def audit_fault_matrix(
                 raise KeyError(f"slip_verdicts[{sid!r}] missing criterion {c.id!r}")
             passed_c = _req_bool(verdict_map[c.id], f"slip_verdicts[{sid}][{c.id}]")
             if passed_c:
-                if math.isfinite(c.weight) and c.weight > 0.0:
-                    earned += c.weight
+                earned_exact += exact_weights[c.id]
                 row.append(0)
             else:
                 failing.append(c.id)
@@ -332,17 +406,21 @@ def audit_fault_matrix(
                 row.append(1)
 
         binary_rows.append(row)
-        loss = max(0.0, total_weight - earned)
-        loss_ratio = (loss / total_weight) if total_weight > 0 else 0.0
+        loss_exact = total_exact - earned_exact
+        loss = _as_float(loss_exact)
+        loss_ratio = _as_float(loss_exact / total_exact) if total_exact > 0 else 0.0
         slip_summaries.append(
             SlipScoreSummary(
                 slip_id=sid,
-                earned_weight=earned,
+                earned_weight=_as_float(earned_exact),
                 point_loss=loss,
                 loss_ratio=loss_ratio,
                 failing_criteria=tuple(failing),
             )
         )
+
+        if golden_failed:
+            continue
 
         if not failing:
             findings.append(
@@ -358,9 +436,52 @@ def audit_fault_matrix(
 
         sc_meta = slip_meta_map.get(sid)
         if sc_meta is not None:
+            untriggered = [rc for rc in sc_meta.root_criteria if rc not in failing]
+            if untriggered:
+                findings.append(
+                    RubricFinding(
+                        kind="ROOT_CRITERION_UNTRIGGERED",
+                        severity="ERROR",
+                        subject=sid,
+                        message=(
+                            f"Slip {sid!r} failed {failing} but its declared root criteria "
+                            f"{untriggered} still passed."
+                        ),
+                        details={
+                            "root_criteria": list(sc_meta.root_criteria),
+                            "untriggered_roots": untriggered,
+                            "failing_criteria": failing,
+                        },
+                    )
+                )
+
+            min_loss_exact = _exact(sc_meta.min_expected_point_loss)
             if (
-                sc_meta.max_expected_point_loss is not None
-                and loss > sc_meta.max_expected_point_loss + 1e-9
+                sc_meta.min_expected_point_loss is not None
+                and min_loss_exact is not None
+                and loss_exact < min_loss_exact
+            ):
+                findings.append(
+                    RubricFinding(
+                        kind="UNDERPENALIZED_SLIP",
+                        severity="ERROR",
+                        subject=sid,
+                        message=(
+                            f"Slip {sid!r} lost only {loss:.2f} points across {failing}, below "
+                            f"min_expected_point_loss={sc_meta.min_expected_point_loss:.2f}."
+                        ),
+                        details={
+                            "point_loss": loss,
+                            "min_expected_point_loss": _json_number(
+                                sc_meta.min_expected_point_loss
+                            ),
+                            "failing_criteria": failing,
+                        },
+                    )
+                )
+
+            if sc_meta.max_expected_point_loss is not None and _exceeds(
+                loss_exact, sc_meta.max_expected_point_loss
             ):
                 findings.append(
                     RubricFinding(
@@ -373,22 +494,21 @@ def audit_fault_matrix(
                         ),
                         details={
                             "point_loss": loss,
-                            "max_expected_point_loss": sc_meta.max_expected_point_loss,
+                            "max_expected_point_loss": _json_number(
+                                sc_meta.max_expected_point_loss
+                            ),
                             "failing_criteria": failing,
                         },
                     )
                 )
             elif sc_meta.root_criteria:
-                root_weight = sum(
-                    crit_by_id[rc].weight
-                    for rc in sc_meta.root_criteria
-                    if math.isfinite(crit_by_id[rc].weight) and crit_by_id[rc].weight > 0.0
-                )
+                root_exact = sum((exact_weights[rc] for rc in sc_meta.root_criteria), Fraction(0))
+                root_weight = _as_float(root_exact)
                 unscoped = [cid for cid in failing if cid not in sc_meta.root_criteria]
                 if (
-                    root_weight > 0.0
+                    root_exact > 0
                     and unscoped
-                    and loss > max_cascade_multiplier * root_weight + 1e-9
+                    and _exceeds(loss_exact, max_cascade_multiplier, scale=root_exact)
                 ):
                     findings.append(
                         RubricFinding(
@@ -473,10 +593,19 @@ def audit_fault_matrix(
                 )
             )
 
-    # 4. Dead criteria, duplicate failure signatures, and strict implication
-    if ordered_slip_ids:
+    findings.extend(_pairwise_bound_findings(consistent_bounds, fail_signatures))
+
+    # 4. Dead criteria, duplicate failure signatures, strict implication, and umbrella unions
+    if ordered_slip_ids and not golden_failed:
+        umbrella_findings = _umbrella_findings(
+            criteria, crit_by_id, fail_signatures, ordered_slip_ids
+        )
+        # An umbrella finding already names its components, so the pairwise
+        # component -> umbrella implications would only repeat it.
+        umbrella_ids = {f.subject for f in umbrella_findings}
+
         for c in criteria:
-            if not fail_signatures[c.id] and c.id not in golden_failed:
+            if not fail_signatures[c.id]:
                 findings.append(
                     RubricFinding(
                         kind="DEAD_CRITERION",
@@ -486,7 +615,7 @@ def audit_fault_matrix(
                             f"Criterion {c.id!r} passed across the golden reference and all "
                             f"{len(ordered_slip_ids)} slip cases."
                         ),
-                        details={"weight": c.weight if math.isfinite(c.weight) else str(c.weight)},
+                        details={"weight": _json_number(c.weight)},
                     )
                 )
 
@@ -515,11 +644,13 @@ def audit_fault_matrix(
                             details={
                                 "criteria": [ca.id, cb.id],
                                 "shared_slips": sorted(sig_a),
-                                "combined_weight": ca.weight + cb.weight,
+                                "combined_weight": _combined_weight(ca.weight, cb.weight),
                             },
                         )
                     )
                 elif sig_a < sig_b and ca.id not in cb.depends_on:
+                    if cb.id in umbrella_ids:
+                        continue
                     findings.append(
                         RubricFinding(
                             kind="IMPLIED_CRITERION",
@@ -533,6 +664,8 @@ def audit_fault_matrix(
                         )
                     )
                 elif sig_b < sig_a and cb.id not in ca.depends_on:
+                    if ca.id in umbrella_ids:
+                        continue
                     findings.append(
                         RubricFinding(
                             kind="IMPLIED_CRITERION",
@@ -546,24 +679,27 @@ def audit_fault_matrix(
                         )
                     )
 
+        findings.extend(umbrella_findings)
+
     rank = _exact_rational_rank(binary_rows, len(criteria))
     rank_deficiency = len(criteria) - rank
     losses = [s.point_loss for s in slip_summaries]
     min_loss = min(losses) if losses else 0.0
     max_loss = max(losses) if losses else 0.0
+    ignored = normalize_rule_ids(ignore_rules)
 
     return RubricAuditReport(
         total_weight=total_weight,
         criterion_count=len(criteria),
         slip_count=len(ordered_slip_ids),
-        golden_score=golden_score,
+        golden_score=_as_float(golden_exact),
         noop_score=noop_score,
         min_slip_loss=min_loss,
         max_slip_loss=max_loss,
         matrix_rank=rank,
         rank_deficiency=rank_deficiency,
         slip_summaries=tuple(slip_summaries),
-        findings=tuple(findings),
+        findings=tuple(f for f in findings if f.kind not in ignored),
     )
 
 
@@ -578,6 +714,7 @@ def evaluate_callable_rubric(
     max_noop_ratio: float = 0.20,
     max_cascade_multiplier: float = 2.0,
     max_unscoped_failures: int = 2,
+    ignore_rules: Sequence[str] = (),
 ) -> RubricAuditReport:
     """Evaluate criterion predicates over golden/slip candidates and audit the fault matrix."""
     for c in criteria:
@@ -603,7 +740,28 @@ def evaluate_callable_rubric(
         max_noop_ratio=max_noop_ratio,
         max_cascade_multiplier=max_cascade_multiplier,
         max_unscoped_failures=max_unscoped_failures,
+        ignore_rules=ignore_rules,
     )
+
+
+def loads_rubric_json(text: str) -> dict[str, Any]:
+    """Parse rubric matrix JSON with exact decimals, rejecting ambiguous or non-finite input.
+
+    Non-integer numbers become ``Decimal``. Duplicate object keys, ``NaN``/``Infinity``
+    constants, and a non-object root raise ``ValueError``.
+    """
+    try:
+        raw = json.loads(
+            text,
+            parse_float=Decimal,
+            parse_constant=_reject_nonfinite_constant,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
+    except InvalidOperation as exc:
+        raise ValueError("rubric matrix JSON number exceeds the supported exponent range") from exc
+    if not isinstance(raw, dict):
+        raise ValueError("rubric matrix JSON root must be an object")
+    return raw
 
 
 def load_rubric_matrix_spec(
@@ -652,7 +810,223 @@ def load_rubric_matrix_spec(
     return criteria, golden, slip_verdicts, slips, noop
 
 
-# Private linear-algebra and schema helpers
+# Private graph and loss-bound helpers
+
+
+def _dependency_cycles(
+    criteria: Sequence[CriterionSpec],
+    crit_by_id: Mapping[str, CriterionSpec],
+) -> list[list[str]]:
+    """Return one cycle per back edge of an iterative DFS over ``depends_on``."""
+    cycles: list[list[str]] = []
+    done: set[str] = set()
+    for root in criteria:
+        if root.id in done:
+            continue
+        path = [root.id]
+        path_index = {root.id: 0}
+        stack: list[Iterator[str]] = [iter(dict.fromkeys(root.depends_on))]
+        while stack:
+            dep = next(stack[-1], None)
+            if dep is None:
+                stack.pop()
+                finished = path.pop()
+                del path_index[finished]
+                done.add(finished)
+            elif dep in path_index:
+                cycles.append(path[path_index[dep] :])
+            elif dep not in done:
+                path_index[dep] = len(path)
+                path.append(dep)
+                stack.append(iter(dict.fromkeys(crit_by_id[dep].depends_on)))
+    return cycles
+
+
+def _dependency_ancestors(cid: str, crit_by_id: Mapping[str, CriterionSpec]) -> set[str]:
+    """Return every criterion reachable from ``cid`` through ``depends_on``."""
+    seen: set[str] = set()
+    pending = list(crit_by_id[cid].depends_on)
+    while pending:
+        dep = pending.pop()
+        if dep not in seen:
+            seen.add(dep)
+            pending.extend(crit_by_id[dep].depends_on)
+    return seen
+
+
+def _loss_bound_finding(sc: SlipCase, loss_cap: Fraction | None) -> RubricFinding | None:
+    """Report loss bounds no slip could satisfy; ``loss_cap`` is the total weight if usable."""
+    reasons: list[str] = []
+    lower = _exact(sc.min_expected_point_loss)
+    upper = _exact(sc.max_expected_point_loss)
+    details: dict[str, Any] = {
+        "slip_id": sc.id,
+        "min_expected_point_loss": None,
+        "max_expected_point_loss": None,
+    }
+    for name, raw, exact in (
+        ("min_expected_point_loss", sc.min_expected_point_loss, lower),
+        ("max_expected_point_loss", sc.max_expected_point_loss, upper),
+    ):
+        if raw is None:
+            continue
+        details[name] = _json_number(raw)
+        if exact is None:
+            reasons.append(f"{name}={raw} is not finite")
+        elif exact < 0:
+            reasons.append(f"{name}={raw} is negative")
+    if lower is not None and loss_cap is not None and lower > loss_cap:
+        details["total_weight"] = _as_float(loss_cap)
+        reasons.append(
+            f"min_expected_point_loss={sc.min_expected_point_loss} exceeds "
+            f"total weight {_as_float(loss_cap)}"
+        )
+    if lower is not None and upper is not None and lower > upper:
+        reasons.append(
+            f"min_expected_point_loss={sc.min_expected_point_loss} exceeds "
+            f"max_expected_point_loss={sc.max_expected_point_loss}"
+        )
+    if not reasons:
+        return None
+    return RubricFinding(
+        kind="CONTRADICTORY_LOSS_BOUNDS",
+        severity="ERROR",
+        subject=sc.id,
+        message=f"Slip {sc.id!r} declares unsatisfiable loss bounds: {'; '.join(reasons)}.",
+        details=details,
+    )
+
+
+def _pairwise_bound_findings(
+    slips: Sequence[SlipCase],
+    fail_signatures: Mapping[str, set[str]],
+) -> list[RubricFinding]:
+    """Report slip pairs whose bounds contradict the inclusion of their failing criteria.
+
+    If every criterion failing on ``sa`` also fails on ``sb``, then ``sa`` cannot lose more
+    points than ``sb`` under any non-negative weights, so ``min(sa) > max(sb)`` is impossible.
+    """
+    masks = {
+        sc.id: sum(1 << idx for idx, sig in enumerate(fail_signatures.values()) if sc.id in sig)
+        for sc in slips
+    }
+    bounds = {
+        sc.id: (_exact(sc.min_expected_point_loss), _exact(sc.max_expected_point_loss))
+        for sc in slips
+    }
+    findings: list[RubricFinding] = []
+    for idx, first in enumerate(slips):
+        for second in slips[idx + 1 :]:
+            # Each slip satisfies min <= max, so at most one orientation can contradict.
+            for sa, sb in ((first, second), (second, first)):
+                lower = bounds[sa.id][0]
+                upper = bounds[sb.id][1]
+                if lower is None or upper is None or lower <= upper:
+                    continue
+                if masks[sa.id] & masks[sb.id] != masks[sa.id]:
+                    continue
+                findings.append(
+                    RubricFinding(
+                        kind="CONTRADICTORY_LOSS_BOUNDS",
+                        severity="ERROR",
+                        subject=f"{sa.id},{sb.id}",
+                        message=(
+                            f"Every criterion failing on slip {sa.id!r} also fails on {sb.id!r}, "
+                            f"but min_expected_point_loss={sa.min_expected_point_loss} of "
+                            f"{sa.id!r} exceeds max_expected_point_loss="
+                            f"{sb.max_expected_point_loss} of {sb.id!r}."
+                        ),
+                        details={
+                            "slips": [sa.id, sb.id],
+                            "min_expected_point_loss": _as_float(lower),
+                            "max_expected_point_loss": _as_float(upper),
+                        },
+                    )
+                )
+    return findings
+
+
+def _umbrella_findings(
+    criteria: Sequence[CriterionSpec],
+    crit_by_id: Mapping[str, CriterionSpec],
+    fail_signatures: Mapping[str, set[str]],
+    ordered_slip_ids: Sequence[str],
+) -> list[RubricFinding]:
+    """Report criteria whose failure set is exactly the union of narrower criteria."""
+    masks = {
+        cid: sum(1 << bit for bit, sid in enumerate(ordered_slip_ids) if sid in sig)
+        for cid, sig in fail_signatures.items()
+    }
+
+    def slips_in(mask: int) -> list[str]:
+        return [sid for bit, sid in enumerate(ordered_slip_ids) if mask >> bit & 1]
+
+    findings: list[RubricFinding] = []
+    for cu in criteria:
+        target = masks[cu.id]
+        if target.bit_count() < 2:
+            continue
+        ancestors = _dependency_ancestors(cu.id, crit_by_id)
+        # Distinct proper-subset masks, each keyed to its first criterion in declaration order.
+        candidates: dict[int, str] = {}
+        union = 0
+        for c in criteria:
+            mask = masks[c.id]
+            if mask and mask != target and mask & target == mask and c.id not in ancestors:
+                candidates.setdefault(mask, c.id)
+                union |= mask
+        if union != target:
+            continue
+
+        chosen: list[int] = []
+        uncovered = target
+        while uncovered:
+            # max() keeps the first maximum, so ties resolve to criterion order.
+            gains = {mask: (mask & uncovered).bit_count() for mask in candidates}
+            best = max(gains, key=gains.__getitem__)
+            chosen.append(best)
+            uncovered &= ~best
+        for mask in tuple(chosen):
+            if _union_except(chosen, mask) == target:
+                chosen.remove(mask)
+
+        # After pruning, each remaining component must fail on a slip no other component fails.
+        private = {mask: mask & ~_union_except(chosen, mask) for mask in chosen}
+        if len(chosen) < 2 or not all(private.values()):
+            continue
+
+        members = [mask for mask in candidates if mask in private]
+        components = [candidates[mask] for mask in members]
+        findings.append(
+            RubricFinding(
+                kind="UMBRELLA_OVERLAP",
+                severity="INFO",
+                subject=cu.id,
+                message=(
+                    f"Criterion {cu.id!r} fails on exactly the union of slips failing "
+                    f"{components}; it may charge the same faults twice."
+                ),
+                details={
+                    "components": components,
+                    "witness_slips": {
+                        candidates[mask]: slips_in(private[mask]) for mask in members
+                    },
+                    "umbrella_slips": slips_in(target),
+                },
+            )
+        )
+    return findings
+
+
+def _union_except(masks: Sequence[int], excluded: int) -> int:
+    union = 0
+    for mask in masks:
+        if mask != excluded:
+            union |= mask
+    return union
+
+
+# Private linear-algebra, numeric, and schema helpers
 
 
 def _exact_rational_rank(rows: Sequence[Sequence[int]], num_cols: int) -> int:
@@ -698,7 +1072,80 @@ def _req_bool(val: object, label: str) -> bool:
     return val
 
 
-def _req_number(val: object, label: str) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+def _check_number(val: object, label: str) -> int | float | Decimal:
+    if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
         raise ValueError(f"{label} must be an int or float, got {type(val).__name__}")
-    return float(val)
+    return val
+
+
+def _req_number(val: object, label: str) -> float:
+    return _as_float(_check_number(val, label))
+
+
+def _opt_number(val: object, label: str) -> float | None:
+    return None if val is None else _req_number(val, label)
+
+
+def _as_float(val: int | float | Decimal | Fraction) -> float:
+    """Convert to ``float``, mapping out-of-range magnitudes to infinity and sNaN to NaN."""
+    try:
+        return float(val)
+    except OverflowError:
+        return math.inf if val > 0 else -math.inf
+    except ValueError:
+        return math.nan
+
+
+def _exact(val: int | float | Decimal | None) -> Fraction | None:
+    """Return the exact decimal value, or ``None`` when absent or outside the float range.
+
+    ``str`` of a float is its shortest round-trip decimal, so ``0.1`` maps to exactly ``1/10``.
+    Checking the float range first also keeps a ``Decimal`` such as ``1e-999999999`` from
+    expanding into a billion-digit denominator.
+    """
+    if val is None:
+        return None
+    approx = _as_float(val)
+    if not math.isfinite(approx):
+        return None
+    if approx == 0.0:
+        return Fraction(0)
+    return Fraction(str(approx)) if isinstance(val, float) else Fraction(val)
+
+
+def _exceeds(
+    value: Fraction, limit: int | float | Decimal, *, scale: Fraction | None = None
+) -> bool:
+    """Compare ``value > limit * scale`` exactly; an infinite or NaN limit follows IEEE rules."""
+    exact_limit = _exact(limit)
+    if exact_limit is None:
+        return _as_float(limit) == -math.inf
+    return value > (exact_limit if scale is None else exact_limit * scale)
+
+
+def _json_number(val: int | float | Decimal) -> int | float | str:
+    """Return a strict-JSON value: non-finite numbers become strings, ``Decimal`` a float."""
+    approx = _as_float(val)
+    if not math.isfinite(approx):
+        return str(val)
+    return val if isinstance(val, int) else approx
+
+
+def _combined_weight(a: float, b: float) -> int | float | str:
+    exact_a, exact_b = _exact(a), _exact(b)
+    if exact_a is None or exact_b is None:
+        return _json_number(_as_float(a) + _as_float(b))
+    return _json_number(_as_float(exact_a + exact_b))
+
+
+def _reject_nonfinite_constant(name: str) -> Any:
+    raise ValueError(f"rubric matrix JSON contains non-finite constant {name}")
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"rubric matrix JSON contains duplicate key {key!r}")
+        out[key] = value
+    return out
