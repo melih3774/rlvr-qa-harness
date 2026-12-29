@@ -1,0 +1,5 @@
+[verifier]
+timeout_sec = 120.0
+
+[verifier.env]
+JUDGE_API_KEY = "${JUDGE_API_KEY}"

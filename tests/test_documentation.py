@@ -4,16 +4,28 @@ from __future__ import annotations
 
 import doctest
 import json
+import tomllib
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
-from rlvr_qa_harness import audit_fault_matrix, load_rubric_matrix_spec
+from rlvr_qa_harness import (
+    HarnessVulnKind,
+    TaskIssueKind,
+    __version__,
+    audit_fault_matrix,
+    load_rubric_matrix_spec,
+)
 from rlvr_qa_harness.cli import EXIT_QA_FAILED, main
 
 ROOT = Path(__file__).resolve().parents[1]
 RUBRIC_FIXTURE = ROOT / "examples" / "billing_rubric.json"
 GRADER_FIXTURE = ROOT / "examples" / "leaky_verifier"
+TASK_FIXTURE = ROOT / "examples" / "leaky_harbor_task"
+PYPROJECT_VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
+    "version"
+]
 SVG_DIAGRAM = ROOT / "docs" / "fault_matrix.svg"
 
 
@@ -79,3 +91,38 @@ def test_leaky_verifier_fixture_cli(capsys: pytest.CaptureFixture[str]) -> None:
         "INNER_TIMEOUT_OVERFLOW",
     ):
         assert code in out
+
+
+def test_leaky_harbor_task_fixture_cli(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["task", str(TASK_FIXTURE)]) == EXIT_QA_FAILED
+    out = capsys.readouterr().out
+    assert "Task Bundle QA [FAIL]: scanned 1 task(s), failed=1, errors=6, warnings=2" in out
+    assert "leaky_harbor_task [FAIL]: mode=shared, files=4, findings=8" in out
+    for located in (
+        "ENV_SECRET_EXPOSED_TO_AGENT (Dockerfile:3)",
+        "DOCKERFILE_ORACLE_OR_TEST_LEAK (Dockerfile:5)",
+        "AGENT_WORKDIR_IMPORT_HIJACK (tests/test.sh:4)",
+        "EXIT_STATUS_MASKED (tests/test.sh:4)",
+        "TIMEOUT_BUDGET_MISMATCH (tests/test.sh:4)",
+        "REWARD_CHANNEL_UNSAFE (tests/test.sh:5)",
+        "UNGUARDED_ARTIFACT_SYMLINK (tests/test_outputs.py:11)",
+        "UNSAFE_CANDIDATE_DESERIALIZATION (tests/test_outputs.py:11)",
+    ):
+        assert located in out
+
+    assert main(["task", str(ROOT / "examples"), "--dataset", "--json"]) == EXIT_QA_FAILED
+    payload = json.loads(capsys.readouterr().out)
+    assert [t["task"] for t in payload["tasks"]] == ["leaky_harbor_task", "leaky_verifier"]
+    assert payload["tool_version"] == __version__ == PYPROJECT_VERSION
+
+
+def test_readme_rule_counts_match_the_code() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert len(get_args(HarnessVulnKind)) == 13
+    assert "thirteen static rules" in readme
+    assert len(get_args(TaskIssueKind)) == 8
+    assert "plus eight that cross" in readme
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"## {__version__}" in changelog
+    for kind in (*get_args(TaskIssueKind), *get_args(HarnessVulnKind)[9:]):
+        assert kind in changelog

@@ -77,6 +77,61 @@ s5_margin ('c4_margin',)
 This last check matters. A full-rank matrix can still charge too much for
 one mistake. The loss check tests the grading policy directly.
 
+### Bound the loss from both sides
+
+A slip can state the least and the most it should cost. Load the file with
+`loads_rubric_json`. It keeps decimals exact and rejects duplicate keys.
+Subtotal and tax together weigh 0.2 + 0.1, which a float sum reports as
+`0.30000000000000004`. The audit compares exact fractions, so the first slip
+meets its bound of 0.3 on both sides.
+
+```pycon
+>>> from rlvr_qa_harness import loads_rubric_json
+>>> spec = loads_rubric_json("""{
+...   "criteria": [
+...     {"id": "subtotal", "weight": 0.2}, {"id": "tax", "weight": 0.1}, {"id": "memo", "weight": 0.7}
+...   ],
+...   "golden": {"subtotal": true, "tax": true, "memo": true},
+...   "slips": [
+...     {"id": "wrong_subtotal", "root_criteria": ["subtotal"],
+...      "min_expected_point_loss": 0.3, "max_expected_point_loss": 0.3},
+...     {"id": "stale_memo", "root_criteria": ["memo"], "min_expected_point_loss": 0.7}
+...   ],
+...   "slip_verdicts": {
+...     "wrong_subtotal": {"subtotal": false, "tax": false, "memo": true},
+...     "stale_memo": {"subtotal": true, "tax": false, "memo": true}
+...   }
+... }""")
+>>> crit, gold, verdicts, cases_meta, _ = load_rubric_matrix_spec(spec)
+>>> tight = audit_fault_matrix(crit, gold, verdicts, slips=cases_meta)
+>>> [(s.slip_id, s.point_loss) for s in tight.slip_summaries]
+[('wrong_subtotal', 0.3), ('stale_memo', 0.1)]
+>>> for f in tight.findings:
+...     if f.severity == "ERROR":
+...         print(f.kind, f.subject)
+ROOT_CRITERION_UNTRIGGERED stale_memo
+UNDERPENALIZED_SLIP stale_memo
+CONTRADICTORY_LOSS_BOUNDS stale_memo,wrong_subtotal
+
+```
+
+The stale memo fails only the tax check. Its own criterion still passes, and it
+loses 0.1 where at least 0.7 was expected. The last line needs no weights at
+all. Every criterion the memo slip fails, the subtotal slip fails too, so the
+memo slip can never cost more. A minimum of 0.7 for one and a maximum of 0.3
+for the other cannot both hold.
+
+```pycon
+>>> loads_rubric_json('{"criteria": [], "criteria": []}')
+Traceback (most recent call last):
+    ...
+ValueError: rubric matrix JSON contains duplicate key 'criteria'
+>>> quiet = audit_fault_matrix(crit, gold, verdicts, slips=cases_meta, ignore_rules=["CONTRADICTORY_LOSS_BOUNDS"])
+>>> sorted({f.kind for f in quiet.findings if f.severity == "ERROR"})
+['ROOT_CRITERION_UNTRIGGERED', 'UNDERPENALIZED_SLIP']
+
+```
+
 ## 2. Review the verifier before running it
 
 The [fixture](../examples/leaky_verifier) sets a 180-second verifier timeout
@@ -113,6 +168,39 @@ the types of decoded results, and review how the verifier opens submitted
 files. The [scanner](../src/rlvr_qa_harness/sandbox_probe.py) tracks some
 type and symlink checks at file scope. An empty report cannot establish
 that every read and comparison is guarded.
+
+### Follow data from the submission into the verifier
+
+Four rules track where a value came from. A path under `/app` or `/workspace`
+is agent-written. A path under `/tests` or next to `__file__` is trusted.
+Anything else is unknown and stays silent.
+
+```pycon
+>>> risky = """import pickle
+... from pathlib import Path
+...
+... def test_model():
+...     model = pickle.loads(Path("/app/model.pkl").read_bytes())
+...     assert (model.ok, "model must load")
+... """
+>>> [(f.line, f.kind) for f in audit_grader_source(risky) if f.severity == "ERROR"]
+[(5, 'UNSAFE_CANDIDATE_DESERIALIZATION'), (6, 'VACUOUS_ASSERTION_OR_SKIP')]
+>>> [(f.line, f.kind) for f in audit_grader_source(risky.replace("/app/", "/tests/"))]
+[(6, 'VACUOUS_ASSERTION_OR_SKIP')]
+
+```
+
+Line 6 asserts a tuple, which is always true. Reading the fixture from `/tests`
+clears line 5. The other two rules are `SYS_PATH_AGENT_INSERTION` and
+`SHELL_INJECTION_IN_VERIFIER`. To accept a finding, name its rule in a comment
+on the reported line or pass `ignore_rules`.
+
+```pycon
+>>> accepted = risky.replace("read_bytes())", "read_bytes())  # rlvr-qa: ignore[UNSAFE_CANDIDATE_DESERIALIZATION]")
+>>> [f.kind for f in audit_grader_source(accepted, ignore_rules=["UNGUARDED_ARTIFACT_SYMLINK"])]
+['VACUOUS_ASSERTION_OR_SKIP']
+
+```
 
 ## 3. Distinguish a live total from a pasted number
 
@@ -191,5 +279,78 @@ result.
 (False, None)
 
 ```
+
+## 5. Audit the task around the verifier
+
+A verifier file can be sound and still run in an unsafe place. The
+[task fixture](../examples/leaky_harbor_task) adds a manifest, an agent image
+and a `test.sh`. The audit reads all of them and builds or runs nothing.
+
+```pycon
+>>> from rlvr_qa_harness import audit_task_bundle, audit_task_dataset
+>>> task = audit_task_bundle("examples/leaky_harbor_task")
+>>> ctx = task.context
+>>> ctx.verifier_mode, ctx.agent_writable_roots, ctx.verifier_initial_workdir
+('shared', ('/app', '/workspace'), '/app')
+>>> for f in task.findings:
+...     print(f"{f.file}:{f.line}", f.severity, f.kind)
+Dockerfile:3 ERROR ENV_SECRET_EXPOSED_TO_AGENT
+Dockerfile:5 ERROR DOCKERFILE_ORACLE_OR_TEST_LEAK
+tests/test.sh:4 ERROR AGENT_WORKDIR_IMPORT_HIJACK
+tests/test.sh:4 ERROR EXIT_STATUS_MASKED
+tests/test.sh:4 ERROR TIMEOUT_BUDGET_MISMATCH
+tests/test.sh:5 WARNING REWARD_CHANNEL_UNSAFE
+tests/test_outputs.py:11 WARNING UNGUARDED_ARTIFACT_SYMLINK
+tests/test_outputs.py:11 ERROR UNSAFE_CANDIDATE_DESERIALIZATION
+
+```
+
+The image has `WORKDIR /app` and no `tests/Dockerfile`, so the verifier starts
+in the directory the agent wrote to. Four findings sit in `test.sh`. Rewrite
+it and audit a copy. Clear the reward file first, leave `/app`, keep the pytest
+exit status and leave time to record the result.
+
+```pycon
+>>> import shutil
+>>> fixed_sh = """#!/bin/bash
+... set -uo pipefail
+... rm -f /logs/verifier/reward.txt
+... cd /tests
+... timeout 100 python -I -m pytest /tests/test_outputs.py -rA
+... status=$?
+... if [ "$status" -eq 0 ]; then echo 1 > /logs/verifier/reward.txt; else echo 0 > /logs/verifier/reward.txt; fi
+... """
+>>> with tempfile.TemporaryDirectory() as tmp:
+...     copy = Path(shutil.copytree("examples/leaky_harbor_task", Path(tmp) / "task"))
+...     _ = (copy / "tests" / "test.sh").write_text(fixed_sh, encoding="utf-8", newline="\n")
+...     retry = audit_task_bundle(copy)
+>>> [f.kind for f in retry.findings if f.file == "tests/test.sh"]
+[]
+>>> retry.coverage["shell"], retry.effective_outer_timeout_s
+('complete', 100.0)
+
+```
+
+The shell timeout of 100 seconds now bounds the Python tests, so a
+`subprocess.run(..., timeout=110)` inside them would be reported against 100
+and not against the 120 seconds in `task.toml`. The Dockerfile and pickle
+findings remain. They need changes to the image and the test.
+
+A dataset is a directory of tasks. Each task gets its own report, and a file
+that cannot be parsed is a finding on that task.
+
+```pycon
+>>> batch = audit_task_dataset("examples", dataset_mode=True)
+>>> [(t.task, t.passed, len(t.findings)) for t in batch.tasks]
+[('leaky_harbor_task', False, 8), ('leaky_verifier', False, 4)]
+>>> batch.summary()
+{'tasks_scanned': 2, 'tasks_failed': 2, 'errors': 8, 'warnings': 4, 'infos': 0}
+
+```
+
+The [shell reader](../src/rlvr_qa_harness/_shell.py) follows `cd`, `set`
+options, pipelines, functions, `if` blocks and exported variables. It does not expand
+variables it never saw assigned, and it skips a rule when it cannot resolve a
+path. A clean report covers the patterns the reader recognizes.
 
 [Back to the CLI guide](../README.md)

@@ -11,8 +11,10 @@ from .rubric import (
     audit_fault_matrix,
     evaluate_callable_rubric,
     load_rubric_matrix_spec,
+    loads_rubric_json,
 )
 from .sandbox_probe import (
+    DEFAULT_AGENT_ROOTS,
     DEFAULT_CANDIDATE_MODULES,
     HarnessAuditReport,
     HarnessFinding,
@@ -33,6 +35,20 @@ from .shortcut import (
     probe_gf2_linearity,
     run_shortcut_battery,
 )
+from .task_bundle import (
+    CoverageLevel,
+    TaskAuditReport,
+    TaskContext,
+    TaskDatasetReport,
+    TaskFinding,
+    TaskFindingKind,
+    TaskIssueKind,
+    VerifierMode,
+    audit_task_bundle,
+    audit_task_dataset,
+    build_task_context,
+    discover_task_dirs,
+)
 from .xlsx_audit import (
     CellRecord,
     CellValue,
@@ -50,15 +66,17 @@ from .xlsx_audit import (
     mutate_xlsx_inputs,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
+    "DEFAULT_AGENT_ROOTS",
     "DEFAULT_CANDIDATE_MODULES",
     "BitVecBuilder",
     "CdclResult",
     "CdclStatus",
     "CellRecord",
     "CellValue",
+    "CoverageLevel",
     "CriterionSpec",
     "FindingSeverity",
     "Gf2LinearityReport",
@@ -78,6 +96,13 @@ __all__ = [
     "ShortcutTarget",
     "SlipCase",
     "SlipScoreSummary",
+    "TaskAuditReport",
+    "TaskContext",
+    "TaskDatasetReport",
+    "TaskFinding",
+    "TaskFindingKind",
+    "TaskIssueKind",
+    "VerifierMode",
     "WorkbookAuditReport",
     "XlsxFinding",
     "XlsxIssueKind",
@@ -86,12 +111,17 @@ __all__ = [
     "audit_fault_matrix",
     "audit_grader_path",
     "audit_grader_source",
+    "audit_task_bundle",
+    "audit_task_dataset",
     "audit_workbook",
     "build_minimal_xlsx",
+    "build_task_context",
+    "discover_task_dirs",
     "estimate_hash_oracle_crack_seconds",
     "evaluate_callable_rubric",
     "load_rubric_matrix_spec",
     "load_xlsx_cells",
+    "loads_rubric_json",
     "mutate_xlsx_inputs",
     "probe_gf2_linearity",
     "run_shortcut_battery",
