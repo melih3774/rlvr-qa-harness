@@ -42,12 +42,13 @@ but the total uses that tax correctly, only the tax check should fail.
 ```pycon
 >>> from rlvr_qa_harness import SlipCase, evaluate_callable_rubric
 >>> invoice = dict(units=2, tax=10, total=110, margin=40, memo=110)
+>>> has_nums = lambda r, *ks: all(isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool) for k in ks)
 >>> checks = {
-...     "c1_parse": lambda r: r.get("units") == 2,
-...     "c2_tax": lambda r: "units" in r and r.get("tax") == 5 * r["units"],
-...     "c3_total": lambda r: {"units", "tax"} <= r.keys() and r.get("total") == 50 * r["units"] + r["tax"],
-...     "c4_margin": lambda r: {"total", "tax"} <= r.keys() and r.get("margin") == r["total"] - r["tax"] - 60,
-...     "c5_memo": lambda r: "total" in r and r.get("memo") == r["total"],
+...     "c1_parse": lambda r: has_nums(r, "units") and r["units"] == 2,
+...     "c2_tax": lambda r: has_nums(r, "units", "tax") and r["tax"] == 5 * r["units"],
+...     "c3_total": lambda r: has_nums(r, "units", "tax", "total") and r["total"] == 50 * r["units"] + r["tax"],
+...     "c4_margin": lambda r: has_nums(r, "total", "tax", "margin") and r["margin"] == r["total"] - r["tax"] - 60,
+...     "c5_memo": lambda r: has_nums(r, "total", "memo") and r["memo"] == r["total"],
 ... }
 >>> cases = {
 ...     "s1_parse": dict(units=3, tax=15, total=165, margin=90, memo=165),
@@ -71,8 +72,15 @@ s4_memo_stale ('c5_memo',)
 s5_margin ('c4_margin',)
 >>> {s.point_loss for s in fixed.slip_summaries}
 {2.0}
+>>> checks["c3_total"](dict(invoice, tax=None)), checks["c5_memo"]({"total": None}), checks["c5_memo"]({"total": None, "memo": None})
+(False, False, False)
 
 ```
+
+`has_nums` checks that each required field is an `int` or `float` (and not a
+`bool`) before doing arithmetic or comparing values. Otherwise `tax=None` raises
+`TypeError`, and `r.get("memo") == r.get("total")` awards memo credit to `{}` or
+`{"total": None}` because both sides are `None`.
 
 This last check matters. A full-rank matrix can still charge too much for
 one mistake. The loss check tests the grading policy directly.
@@ -298,17 +306,19 @@ Dockerfile:3 ERROR ENV_SECRET_EXPOSED_TO_AGENT
 Dockerfile:5 ERROR DOCKERFILE_ORACLE_OR_TEST_LEAK
 tests/test.sh:4 ERROR AGENT_WORKDIR_IMPORT_HIJACK
 tests/test.sh:4 ERROR EXIT_STATUS_MASKED
+tests/test.sh:4 WARNING REWARD_CHANNEL_UNSAFE
 tests/test.sh:4 ERROR TIMEOUT_BUDGET_MISMATCH
-tests/test.sh:5 WARNING REWARD_CHANNEL_UNSAFE
 tests/test_outputs.py:11 WARNING UNGUARDED_ARTIFACT_SYMLINK
 tests/test_outputs.py:11 ERROR UNSAFE_CANDIDATE_DESERIALIZATION
 
 ```
 
-The image has `WORKDIR /app` and no `tests/Dockerfile`, so the verifier starts
-in the directory the agent wrote to. Four findings sit in `test.sh`. Rewrite
-it and audit a copy. Clear the reward file first, leave `/app`, keep the pytest
-exit status and leave time to record the result.
+The manifest sets no `environment_mode` and has no `[verifier.environment]`
+table, so the verifier runs in the agent's container. The image has
+`WORKDIR /app`, so it starts in the directory the agent wrote to. Four findings
+sit in `test.sh`. Rewrite it and audit a copy. Drop `set -e` so a failing run
+still reaches the reward write, leave `/app`, keep the pytest exit status and
+leave time to record the result.
 
 ```pycon
 >>> import shutil
@@ -333,8 +343,10 @@ exit status and leave time to record the result.
 
 The shell timeout of 100 seconds now bounds the Python tests, so a
 `subprocess.run(..., timeout=110)` inside them would be reported against 100
-and not against the 120 seconds in `task.toml`. The Dockerfile and pickle
-findings remain. They need changes to the image and the test.
+and not against the 120 seconds in `task.toml`. With several runners, each
+file is checked against the timeout of the runner that executes it. The
+Dockerfile and pickle findings remain. They need changes to the image and the
+test.
 
 A dataset is a directory of tasks. Each task gets its own report, and a file
 that cannot be parsed is a finding on that task.

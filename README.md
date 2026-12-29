@@ -3,16 +3,41 @@
 `rlvr-qa` tests the grader before you run a model evaluation. Introduce one
 mistake at a time and see which checks catch it and how many points it costs.
 
+## Install
+
+To check your own tasks, graders, rubrics or workbooks, install from PyPI. The
+package needs Python 3.11+ and has no third-party runtime dependencies.
+
+```sh
+python -m pip install rlvr-qa-harness
+rlvr-qa task ./my-task
+```
+
+Or run it once without installing:
+
+```sh
+uvx --from rlvr-qa-harness rlvr-qa task ./my-task
+```
+
+The `examples/` commands below read fixture files that are not part of the
+wheel. Run them from a repository checkout:
+
+```sh
+git clone https://github.com/melih3774/rlvr-qa-harness
+cd rlvr-qa-harness
+python -m pip install .
+```
+
 ## Six points off for a tax error, none for a stale memo
 
-The [billing rubric](examples/billing_rubric.json) gives two points each for
+The [billing rubric](https://github.com/melih3774/rlvr-qa-harness/blob/main/examples/billing_rubric.json) gives two points each for
 parsing quantities, calculating tax, computing the total and margin, and reporting
 the total in a memo. The reference earns 10/10. An empty submission earns 0/10.
 
 Now change one thing at a time. Each row below is one such change (a *slip*).
 A **FAIL** means the criterion deducted its two points.
 
-![The tax slip loses six points across tax, total and margin. Rounding loses four. A stale memo still earns full credit.](docs/fault_matrix.svg)
+![The tax slip loses six points across tax, total and margin. Rounding loses four. A stale memo still earns full credit.](https://raw.githubusercontent.com/melih3774/rlvr-qa-harness/main/docs/fault_matrix.svg)
 
 A single tax error trips three checks. If the invoice uses the wrong tax but
 adds it correctly, should it also lose points for arithmetic? In the last row,
@@ -20,11 +45,9 @@ the memo still earns full credit even though it quotes the wrong total.
 
 ### Reproduce the score
 
-From a checkout, install into a Python 3.11+ virtual environment. The package has
-no third-party runtime dependencies.
+From the checkout:
 
 ```sh
-python -m pip install .
 rlvr-qa rubric examples/billing_rubric.json
 ```
 
@@ -52,18 +75,25 @@ The CLI rejects a rubric file with duplicate keys or `NaN`.
 The matrix has rank three over the rationals. Four slips could never establish
 five independent columns. Add a margin-only mistake, then check each calculation
 against the values the submission actually used.
-[The executable walkthrough](docs/walkthrough.md) does this with Python
+[The executable walkthrough](https://github.com/melih3774/rlvr-qa-harness/blob/main/docs/walkthrough.md) does this with Python
 predicates and checks that each mistake now costs two points.
 
 ## Choose a check
 
 | You have | Start with | What you get |
 | --- | --- | --- |
-| Weighted criteria and sample submissions | [`rubric`](src/rlvr_qa_harness/rubric.py) | Per-slip losses, failure patterns and exact matrix rank. Use `evaluate_callable_rubric` to run your own predicates. |
-| A Python verifier | [`grader`](src/rlvr_qa_harness/sandbox_probe.py) | File and line numbers for thirteen static rules. The scanner parses source without importing it. |
-| A task directory | [`task`](src/rlvr_qa_harness/task_bundle.py) | The same rules plus eight that cross `task.toml`, the Dockerfile and `tests/test.sh`. Nothing is built or run. |
-| An Excel workbook | [`xlsx`](src/rlvr_qa_harness/xlsx_audit.py) | Formula dependencies, cache discrepancies and the outputs that change when inputs move. |
-| A constraint problem | [`cnf`](src/rlvr_qa_harness/shortcut.py) | SAT, UNSAT or a budget limit for DIMACS input. The Python API also probes small functions for shortcuts. |
+| Weighted criteria and sample submissions | [`rubric`](https://github.com/melih3774/rlvr-qa-harness/blob/main/src/rlvr_qa_harness/rubric.py) | Per-slip losses, failure patterns and exact matrix rank. Use `evaluate_callable_rubric` to run your own predicates. |
+| A Python verifier | [`grader`](https://github.com/melih3774/rlvr-qa-harness/blob/main/src/rlvr_qa_harness/sandbox_probe.py) | File and line numbers for thirteen static rules. The scanner parses source without importing it. |
+| A task directory | [`task`](https://github.com/melih3774/rlvr-qa-harness/blob/main/src/rlvr_qa_harness/task_bundle.py) | The same rules plus eight that cross `task.toml`, the Dockerfile and `tests/test.sh`. Nothing is built or run. |
+| An Excel workbook | [`xlsx`](https://github.com/melih3774/rlvr-qa-harness/blob/main/src/rlvr_qa_harness/xlsx_audit.py) | Formula dependencies, cache discrepancies and the outputs that change when inputs move. |
+
+`rlvr-qa cnf` is an auxiliary utility. It solves a DIMACS instance with the
+bundled CDCL solver and reports SAT, UNSAT or a budget limit. The
+[`shortcut`](https://github.com/melih3774/rlvr-qa-harness/blob/main/src/rlvr_qa_harness/shortcut.py) Python API also
+probes small functions for shortcuts.
+
+Notes from running the checks on public task corpora are in the
+[field notes](https://github.com/melih3774/rlvr-qa-harness/blob/main/docs/corpus_notes.md).
 
 ### Read a verifier report
 
@@ -71,11 +101,11 @@ predicates and checks that each mistake now costs two points.
 rlvr-qa grader examples/leaky_verifier
 ```
 
-The [example verifier](examples/leaky_verifier/tests/test_outputs.py) imports
+The [example verifier](https://github.com/melih3774/rlvr-qa-harness/blob/main/examples/leaky_verifier/tests/test_outputs.py) imports
 the submission on line 9 and compares its return value with `144` on line 14.
 That makes the comparison depend on the submitted object's equality method.
 Line 17 reads an artifact through a path that may follow a symlink. Line 21
-gives a child 600 seconds inside a [180-second verifier budget](examples/leaky_verifier/task.toml).
+gives a child 600 seconds inside a [180-second verifier budget](https://github.com/melih3774/rlvr-qa-harness/blob/main/examples/leaky_verifier/task.toml).
 
 These four findings produce exit code `2`. Treat a clean scan as a starting
 point for review. For example, the scanner recognizes some guards anywhere in
@@ -87,11 +117,12 @@ a file and cannot tell whether each guard protects the relevant read.
 rlvr-qa task examples/leaky_harbor_task
 ```
 
-The [example task](examples/leaky_harbor_task) has a manifest, an agent image,
-a `test.sh` and one Python test. The audit first resolves what the agent can
-write. Here the verifier runs in the agent's container, so `/app` and
-`/workspace` are agent-writable. With `[verifier].environment_mode = "separate"`
-or a `tests/Dockerfile`, only the `artifacts` paths are.
+The [example task](https://github.com/melih3774/rlvr-qa-harness/tree/main/examples/leaky_harbor_task) has a manifest, an agent image,
+a `test.sh` and one Python test. It is a synthetic regression fixture that packs
+several cross-layer defects into one directory. The audit first resolves what
+the agent can write. Here the verifier runs in the agent's container, so `/app`
+and `/workspace` are agent-writable. With `[verifier].environment_mode = "separate"`
+or a `[verifier.environment]` table, only the `artifacts` paths are.
 
 ```text
 Task Bundle QA [FAIL]: scanned 1 task(s), failed=1, errors=6, warnings=2
@@ -104,14 +135,15 @@ Task Bundle QA [FAIL]: scanned 1 task(s), failed=1, errors=6, warnings=2
 | `AGENT_WORKDIR_IMPORT_HIJACK` | `tests/test.sh:4` | `python -m pytest` runs from `/app`, so `/app` comes first on `sys.path`. |
 | `EXIT_STATUS_MASKED` | `tests/test.sh:4` | The pipe into `tee` discards the pytest exit status. |
 | `TIMEOUT_BUDGET_MISMATCH` | `tests/test.sh:4` | `timeout 120` equals the 120-second verifier budget and a reward write follows. |
-| `REWARD_CHANNEL_UNSAFE` | `tests/test.sh:5` | The reward file is never cleared before the first write. |
+| `REWARD_CHANNEL_UNSAFE` | `tests/test.sh:4` | `set -e` can abort the script before any reward is written. |
 | `UNSAFE_CANDIDATE_DESERIALIZATION` | `tests/test_outputs.py:11` | `pickle.loads` reads a file the agent wrote. |
 
 The same line also carries the `UNGUARDED_ARTIFACT_SYMLINK` warning from the
 `grader` rules. The other task rules are `VERIFIER_EXECUTES_AGENT_CODE`
 (`pip install /app`, `source /app/.venv/bin/activate`) and
 `UNPARSEABLE_VERIFIER_ARTIFACT`. A file that cannot be parsed becomes a finding,
-and the remaining files and tasks are still audited.
+and the remaining files and tasks are still audited. A task with neither
+`tests/test.sh` nor a Python file under `tests/` gets the same finding.
 
 Pass a directory of tasks with `--dataset`. The shell reader handles quoting,
 heredocs, `cd`, `set` options, pipelines, functions and `if` blocks. A script that uses
@@ -148,8 +180,10 @@ rlvr-qa cnf instance.cnf --max-conflicts 50000 --time-limit 5.0 --fail-if-sat --
 
 The last two commands use your own files. The built-in workbook evaluator handles
 arithmetic, comparisons, cross-sheet references and common functions such as
-`SUMIF` and `ROUND`. The default `auto` uses LibreOffice when available and
-otherwise selects the built-in evaluator. Pin the backend for reproducible runs.
+`SUMIF` and `ROUND`. A formula it cannot evaluate is reported as
+`UNEVALUABLE_FORMULA`, and the outputs that depend on it are not judged for
+sensitivity. The default `auto` uses LibreOffice when available and otherwise
+selects the built-in evaluator. Pin the backend for reproducible runs.
 
 All commands support `--json`. Use the exit code to decide whether to stop a job.
 `task --json` wraps its per-task results in an envelope with `schema_version`,
@@ -158,7 +192,7 @@ All commands support `--json`. Use the exit code to decide whether to stop a job
 | Code | Meaning |
 | --- | --- |
 | `0` | The configured checks passed. By default `cnf` returns zero even on `BUDGET_EXCEEDED`. |
-| `1` | The command could not process its arguments or input, such as malformed JSON or DIMACS, an unknown `--ignore` rule, or a path with no task directories. |
+| `1` | The command could not process its arguments or input, such as malformed JSON or DIMACS, an unknown `--ignore` rule, a non-finite or out-of-range numeric option, or a path with no task directories. |
 | `2` | An audit found an error, or a warning with `--strict-warnings`. For `cnf`, `--fail-if-sat` rejects both SAT and budget exhaustion. `--fail-on-budget` rejects budget exhaustion alone. |
 
 ## Development
@@ -170,9 +204,9 @@ mypy src
 pytest
 ```
 
-[CI](.github/workflows/ci.yml) runs the tests, including the walkthrough doctests,
+[CI](https://github.com/melih3774/rlvr-qa-harness/blob/main/.github/workflows/ci.yml) runs the tests, including the walkthrough doctests,
 on Linux (Python 3.11–3.14) and Windows (3.12 and 3.14). A `v*` tag builds the
-wheel, installs it and publishes through the [release workflow](.github/workflows/publish.yml).
-Changes are listed in the [changelog](CHANGELOG.md).
+wheel, installs it and publishes through the [release workflow](https://github.com/melih3774/rlvr-qa-harness/blob/main/.github/workflows/publish.yml).
+Changes are listed in the [changelog](https://github.com/melih3774/rlvr-qa-harness/blob/main/CHANGELOG.md).
 
-[MIT license](LICENSE)
+[MIT license](https://github.com/melih3774/rlvr-qa-harness/blob/main/LICENSE)

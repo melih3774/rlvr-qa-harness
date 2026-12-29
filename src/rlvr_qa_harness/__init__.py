@@ -66,7 +66,7 @@ from .xlsx_audit import (
     mutate_xlsx_inputs,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "DEFAULT_AGENT_ROOTS",
