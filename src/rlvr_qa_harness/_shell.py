@@ -895,6 +895,10 @@ class ShellCommand:
     nested: bool
     redirects: tuple[ShellRedirect, ...]
     raw: tuple[str, ...] = ()
+    # 0 in the main shell, else an id unique to one subshell or one function call. `exit`
+    # leaves only its subshell and `return` only its function call.
+    subshell: int = 0
+    call: int = 0
 
     @property
     def name(self) -> str:
@@ -1144,6 +1148,9 @@ class _Ctx:
     nested: bool = False
     tail_swallowed: bool = False
     outer_pipe: tuple[int, int, int] | None = None
+    conditional: bool = False
+    subshell: int = 0
+    call: int = 0
 
 
 class _Interpreter:
@@ -1161,6 +1168,11 @@ class _Interpreter:
         self.status_reads: list[int] = []
         self._call_depth = 0
         self._calls = 0
+        self._scopes = 0
+
+    def _new_scope(self) -> int:
+        self._scopes += 1
+        return self._scopes
 
     def note_partial(self, reason: str) -> None:
         if reason not in self.partial_reasons:
@@ -1201,6 +1213,9 @@ class _Interpreter:
         inner_ctx = replace(ctx, in_condition=ctx.in_condition or pipeline.negated)
         for idx, command in enumerate(pipeline.commands):
             target = st.copy() if count > 1 else st
+            if count > 1:
+                # Each stage of a pipeline runs in its own subshell.
+                inner_ctx = replace(inner_ctx, subshell=self._new_scope())
             pipe = (pid, idx, count)
             if count == 1 and ctx.outer_pipe is not None:
                 pipe = ctx.outer_pipe
@@ -1217,8 +1232,15 @@ class _Interpreter:
                     count > 1,
                 )
             else:
+                # The body of `a && { ...; }` runs only when `a` allows it.
                 self.run_compound(
-                    command, target, inner_ctx, pipe, guarded, swallowed and is_last, count > 1
+                    command,
+                    target,
+                    replace(inner_ctx, conditional=inner_ctx.conditional or conditional),
+                    pipe,
+                    guarded,
+                    swallowed and is_last,
+                    count > 1,
                 )
 
     def run_compound(
@@ -1283,8 +1305,9 @@ class _Interpreter:
                 self.run_list(body, st, replace(body_ctx, tail_swallowed=swallowed))
         elif node.kind == "subshell":
             scoped = st.copy()
+            sub_ctx = replace(body_ctx, tail_swallowed=swallowed, subshell=self._new_scope())
             for body in node.bodies:
-                self.run_list(body, scoped, replace(body_ctx, tail_swallowed=swallowed))
+                self.run_list(body, scoped, sub_ctx)
         elif node.kind == "function" and node.name:
             # A definition runs nothing. The body is interpreted at each call site.
             self.functions[node.name] = node.bodies
@@ -1349,7 +1372,7 @@ class _Interpreter:
             in_condition=ctx.in_condition,
             guarded=guarded,
             status_swallowed=swallowed,
-            conditional=conditional,
+            conditional=conditional or ctx.conditional,
             pipeline=pipe[0],
             pipe_index=pipe[1],
             pipe_len=pipe[2],
@@ -1357,6 +1380,8 @@ class _Interpreter:
             nested=ctx.nested,
             redirects=redirects,
             raw=tuple(w.raw for w in cmd.words),
+            subshell=ctx.subshell,
+            call=ctx.call,
         )
         self.records.append(record)
         if not argv:
@@ -1376,6 +1401,8 @@ class _Interpreter:
                 in_condition=ctx.in_condition or guarded,
                 tail_swallowed=swallowed,
                 outer_pipe=pipe if in_pipeline else ctx.outer_pipe,
+                conditional=ctx.conditional or conditional,
+                call=self._new_scope(),
             )
             try:
                 for items in body:

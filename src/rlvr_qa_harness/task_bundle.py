@@ -141,6 +141,8 @@ _BENIGN_COMMANDS: frozenset[str] = frozenset(
         "typeset",
         "readonly",
         "mkdir",
+        "chmod",
+        "chown",
         "touch",
         "umask",
         "shopt",
@@ -643,7 +645,8 @@ def discover_task_dirs(target: Path | str, *, dataset_mode: bool = False) -> tup
     ``target`` is a single task when it holds ``task.toml``, or a ``tests/`` directory next to
     a ``Dockerfile`` (root or ``environment/``). Otherwise, or when ``dataset_mode`` is set,
     directories holding ``task.toml`` one or two levels below ``target`` are returned, sorted
-    by relative path. Symlinked directories are never followed.
+    by relative path. Symlinked directories are never followed. A ``task.toml`` that is not a
+    regular file still marks a task, so the audit can report it.
     """
     root = Path(target)
     if not root.exists():
@@ -655,11 +658,11 @@ def discover_task_dirs(target: Path | str, *, dataset_mode: bool = False) -> tup
 
     found: list[tuple[str, Path]] = []
     for child in _child_dirs(root):
-        if (child / "task.toml").is_file():
+        if _has_manifest(child):
             found.append((child.relative_to(root).as_posix(), child))
             continue
         for grandchild in _child_dirs(child):
-            if (grandchild / "task.toml").is_file():
+            if _has_manifest(grandchild):
                 found.append((grandchild.relative_to(root).as_posix(), grandchild))
     if not found:
         raise ValueError(f"no task directories found under {root}")
@@ -667,8 +670,13 @@ def discover_task_dirs(target: Path | str, *, dataset_mode: bool = False) -> tup
     return tuple(path for _, path in found)
 
 
+def _has_manifest(d: Path) -> bool:
+    manifest = d / "task.toml"
+    return manifest.exists() or _is_link(manifest)
+
+
 def _is_single_task(d: Path) -> bool:
-    if (d / "task.toml").is_file():
+    if _has_manifest(d):
         return True
     return (d / "tests").is_dir() and (
         (d / "Dockerfile").is_file() or (d / "environment" / "Dockerfile").is_file()
@@ -732,6 +740,17 @@ def _unparseable(file: str, exc: BaseException) -> TaskFinding:
     )
 
 
+def _not_a_file(file: str) -> TaskFinding:
+    return TaskFinding(
+        kind="UNPARSEABLE_VERIFIER_ARTIFACT",
+        severity="ERROR",
+        file=file,
+        line=0,
+        message=f"{file} exists but is not a regular file; it could not be read.",
+        details={"error": "NotARegularFile"},
+    )
+
+
 def _table(data: Mapping[str, Any], *keys: str) -> Mapping[str, Any]:
     cur: Any = data
     for key in keys:
@@ -785,6 +804,9 @@ def _load_bundle(task_dir: Path) -> _Bundle:
             findings.append(_unparseable("task.toml", exc))
             coverage["manifest"] = "partial"
             manifest = {}
+    elif manifest_path.exists() or _is_link(manifest_path):
+        findings.append(_not_a_file("task.toml"))
+        coverage["manifest"] = "partial"
 
     agent_dockerfile: Path | None = None
     agent_context: Path | None = None
@@ -813,10 +835,15 @@ def _load_bundle(task_dir: Path) -> _Bundle:
         if verifier_model is None:
             coverage["dockerfile"] = "partial"
 
+    # Harbor resolves the mode from the manifest alone: an explicit `environment_mode` wins,
+    # otherwise a `[verifier.environment]` table selects a separate verifier container. A
+    # `tests/Dockerfile` on its own changes nothing.
     verifier_table = _table(manifest, "verifier")
-    separate = verifier_table.get("environment_mode") == "separate" or (
-        verifier_dockerfile is not None
-    )
+    raw_mode = verifier_table.get("environment_mode")
+    if raw_mode is not None:
+        separate = raw_mode == "separate"
+    else:
+        separate = isinstance(verifier_table.get("environment"), Mapping)
     mode: VerifierMode = "separate" if separate else "shared"
 
     agent_workdir = _final_workdir(agent_model)
@@ -1261,6 +1288,126 @@ def _write_value(record: ShellCommand) -> str:
     return "0" if number == 0.0 else "number"
 
 
+def _truncates_reward(record: ShellCommand) -> bool:
+    """Whether a reward write replaces the file content instead of appending to it."""
+    if record.name == "tee":
+        return not any(a in {"-a", "--append"} for a in record.argv[1:])
+    return any(
+        r.op in {">", ">|", "&>"} and r.fd in {None, 1} and _is_reward_target(r.target, r.raw)
+        for r in record.redirects
+    )
+
+
+def _reward_paths(record: ShellCommand) -> frozenset[str]:
+    """Absolute paths of the reward files a write targets, when they are statically known."""
+    targets = [
+        r.target
+        for r in record.redirects
+        if r.op in _OUTPUT_REDIRS and r.fd in {None, 1} and _is_reward_target(r.target, r.raw)
+    ]
+    if not targets and record.name == "tee":
+        targets = [a for a in record.argv[1:] if not a.startswith("-") and _is_reward_target(a, a)]
+    if not targets and record.name in _COPY_COMMANDS and len(record.argv) > 2:
+        targets = [record.argv[-1]]
+    paths: set[str] = set()
+    for target in targets:
+        paths.update(resolve_paths(target, record.cwds))
+    return frozenset(paths)
+
+
+def _leaves_script(record: ShellCommand, before: ShellCommand) -> bool:
+    """Whether the command can end the script before ``before`` runs.
+
+    ``exit`` and ``exec`` of a command end the shell they run in, and ``return`` ends one
+    function call. Inside a subshell or a function they end the script only through ``set -e``.
+    """
+    if record.nested:
+        return False
+    if record.name == "return":
+        return record.call == before.call or record.errexit_maybe
+    if record.name == "exec" and len(record.argv) < 2:
+        return False
+    if record.name not in {"exit", "exec"}:
+        return False
+    return record.subshell in {0, before.subshell} or record.errexit_maybe
+
+
+_LOGS_PATH_RE = re.compile(r"(?<![\w./$}-])/logs(?:/[^\s;&|<>'\"()]*)?")
+_LOGS_DIR_COMMANDS: frozenset[str] = frozenset(
+    {"mkdir", "install", "chmod", "chown", "chgrp", "setfacl", "touch", "tee"}
+)
+
+
+def _is_verifier_logs_path(path: str) -> bool:
+    """Whether ``path`` is ``/logs`` or lies at or under ``/logs/verifier``."""
+    path = path.strip()
+    if path != "/logs" and not path.startswith("/logs/"):
+        return False
+    first = path[len("/logs") :].strip("/").split("/", 1)[0]
+    # Globs, brace lists and variables can all expand to `verifier`.
+    return first in {"", "verifier"} or any(ch in first for ch in "*?[{$")
+
+
+def _agent_image_logs_line(model: DockerfileModel | None) -> int | None:
+    """Line of the first instruction that puts ``/logs`` or ``/logs/verifier`` in the agent image.
+
+    Covers ``WORKDIR``, ``COPY`` / ``ADD`` destinations and ``RUN`` clauses that create the
+    directory, change its mode or owner, or write into it.
+    """
+    if model is None or not model.stages:
+        return None
+    chain = model.ancestry(len(model.stages) - 1)
+    hits: list[int] = []
+    for index in chain:
+        stage = model.stages[index]
+        for op in stage.ops:
+            if isinstance(op, CopyOp):
+                if _is_verifier_logs_path(op.dest):
+                    hits.append(op.line)
+            elif len(op.command) <= _MAX_RUN_CHARS and _run_touches_verifier_logs(op.command):
+                hits.append(op.line)
+        if any(_is_verifier_logs_path(d) for d in stage.known_dirs):
+            # WORKDIR and directory destinations are resolved by the Dockerfile model.
+            later = [s.line for s in model.stages if s.line > stage.line]
+            stop = min(later, default=math.inf)
+            hits.append(
+                next(
+                    (
+                        ins.line
+                        for ins in model.instructions
+                        if stage.line < ins.line < stop
+                        and ins.keyword in {"WORKDIR", "COPY", "ADD"}
+                        and "logs" in ins.args
+                    ),
+                    stage.line,
+                )
+            )
+    return min(hits, default=None)
+
+
+def _run_touches_verifier_logs(command: str) -> bool:
+    for clause in _CLAUSE_SPLIT_RE.split(command):
+        redirected = re.search(r">>?\s*(/logs[^\s;&|<>'\"()]*)", clause)
+        if redirected and _is_verifier_logs_path(redirected.group(1)):
+            return True
+        tokens = _clause_tokens(clause)
+        if not tokens:
+            continue
+        name = posixpath.basename(tokens[0])
+        operands = [t for t in tokens[1:] if not t.startswith("-")]
+        if name in _COPY_COMMANDS and name != "install":
+            operands = operands[-1:]
+        elif name not in _LOGS_DIR_COMMANDS:
+            continue
+        if any(
+            _is_verifier_logs_path(m.group(0))
+            for operand in operands
+            for m in _LOGS_PATH_RE.finditer(operand)
+        ):
+            return True
+    return False
+
+
 # --------------------------------------------------------------------------------------------
 # Shell layer: rules
 # --------------------------------------------------------------------------------------------
@@ -1276,11 +1423,13 @@ class _ShellRules:
         context: TaskContext,
         analysis: ShellAnalysis,
         outer_timeout: Fraction | None,
+        agent_logs_line: int | None = None,
     ) -> None:
         self.roots = context.agent_writable_roots
         self.mode = context.verifier_mode
         self.analysis = analysis
         self.outer = outer_timeout
+        self.agent_logs_line = agent_logs_line
         self.invocations = [_resolve_invocation(r) for r in analysis.commands]
         self.runners = [inv for inv in self.invocations if self._is_runner(inv)]
         self.writes = self._reward_writes()
@@ -1533,7 +1682,7 @@ class _ShellRules:
                 # than `$?`.
                 graded = any(
                     id(m) in runner_ids or id(m) in reward_ids for m in downstream
-                ) or self._graded_without_status(record, later)
+                ) or self._graded_without_status(record, later, by_pipeline[record.pipeline])
                 if not record.pipefail and not self.analysis.mentions_pipestatus and not graded:
                     tail = downstream[-1].name if downstream else "..."
                     self._emit(
@@ -1549,47 +1698,44 @@ class _ShellRules:
                     )
                     continue
 
-            discarded = record.status_swallowed or (
-                not record.errexit_maybe and not record.guarded and not record.in_condition
-            )
-            if not discarded or any(w.value != "1" for w in later):
+            unconditional, overwritten = self._unconditional_pass(later)
+            if unconditional is None or self._aborts_on_failure(record):
                 continue
-            unconditional = next(
-                (
-                    w
-                    for w in later
-                    if w.record.depth == 0
-                    and not w.record.conditional
-                    and not w.record.guarded
-                    and not w.record.in_condition
-                    and not w.record.nested
-                ),
-                None,
-            )
-            if unconditional is None:
-                continue
+            # A failing run reaches the write unless the script can leave first. Any exit in
+            # between counts, because a saved status (`rc=$?`) can decide it much later.
             exits_between = any(
-                r.name in {"exit", "return", "exec"}
+                _leaves_script(r, unconditional.record)
                 for r in commands
                 if record.order < r.order < unconditional.record.order
             )
             if exits_between:
                 continue
-            how = "`|| true`" if record.status_swallowed else "an unchecked exit status"
+            if record.status_swallowed:
+                how = "`|| true`"
+            elif record.guarded or record.in_condition:
+                how = "a status check that does not stop the script"
+            else:
+                how = "an unchecked exit status"
+            details: dict[str, Any] = {
+                "variant": "unconditional_reward",
+                "command": _show(record, 32),
+                "reward_line": unconditional.record.line,
+            }
+            if overwritten is None:
+                outcome = "no branch records a failure."
+            else:
+                outcome = f"the reward written on line {overwritten.record.line} is overwritten."
+                details["overwritten_line"] = overwritten.record.line
             self._emit(
                 "EXIT_STATUS_MASKED",
                 "ERROR",
                 record,
                 (
                     f"`{_show(record)}` ends with {how} and line "
-                    f"{unconditional.record.line} then writes reward 1 unconditionally; no "
-                    f"branch records a failure."
+                    f"{unconditional.record.line} then writes reward 1 unconditionally; "
+                    f"{outcome}"
                 ),
-                {
-                    "variant": "unconditional_reward",
-                    "command": _show(record, 32),
-                    "reward_line": unconditional.record.line,
-                },
+                details,
             )
 
         for record in commands:
@@ -1633,12 +1779,67 @@ class _ShellRules:
                     {"variant": "agent_reward_copy", "sources": agent_sources},
                 )
 
-    def _graded_without_status(self, record: ShellCommand, later: list[_RewardWrite]) -> bool:
-        """Whether later reward writes exist and none of them can depend on ``$?``."""
+    def _graded_without_status(
+        self,
+        record: ShellCommand,
+        later: list[_RewardWrite],
+        stages: Sequence[ShellCommand],
+    ) -> bool:
+        """Whether later reward writes exist and none of them can depend on the exit status."""
         if not later or all(w.value == "1" for w in later):
+            return False
+        # `if a | b; then`, `a | b && ...` and `a | b || ...` branch on the pipeline status
+        # without reading `$?`. `a | b || true` discards it.
+        branches = any(m.in_condition or m.guarded for m in stages)
+        if branches and not any(m.status_swallowed for m in stages):
             return False
         last = max(w.record.order for w in later)
         return not any(record.order <= read < last for read in self.analysis.status_reads)
+
+    def _unconditional_pass(
+        self, later: list[_RewardWrite]
+    ) -> tuple[_RewardWrite | None, _RewardWrite | None]:
+        """Return the top-level write of reward 1 that every run reaches, if it has the last word.
+
+        The second item is the earlier write of another value that it overwrites, if any.
+        """
+        for idx, write in enumerate(later):
+            rec = write.record
+            if (
+                write.value != "1"
+                or rec.depth != 0
+                or rec.conditional
+                or rec.guarded
+                or rec.in_condition
+                or rec.nested
+            ):
+                continue
+            if any(w.value != "1" for w in later[idx + 1 :]):
+                continue
+            earlier = [w for w in later[:idx] if w.value != "1"]
+            if not earlier:
+                return write, None
+            # Appending to a recorded failure does not replace it.
+            if _truncates_reward(rec):
+                return write, earlier[-1]
+        return None, None
+
+    def _aborts_on_failure(self, record: ShellCommand) -> bool:
+        """Whether a failure of this command ends the script through ``set -e`` or an ERR trap."""
+        if record.guarded or record.in_condition or record.status_swallowed:
+            return False
+        if record.pipe_index != record.pipe_len - 1 and not record.pipefail:
+            return False
+        if record.errexit:
+            return True
+        helpers = self.analysis.function_names
+        for trap in self.analysis.traps:
+            if trap.order >= record.order or "ERR" not in trap.signals:
+                continue
+            words = trap.handler.split()
+            if re.search(r"\b(?:exit|return)\b", trap.handler) or (words and words[0] in helpers):
+                return True
+        return False
 
     # -- TIMEOUT_BUDGET_MISMATCH -------------------------------------------------------------
 
@@ -1745,54 +1946,103 @@ class _ShellRules:
                         return True
             return False
 
-        for inv in self.runners:
-            rec = inv.record
-            if (
+        # `set -e` ends the script at the first failing statement. A pipeline is one statement.
+        first_write = writes[0]
+        runner_ids = {id(inv.record) for inv in self.runners}
+
+        def aborts_before_reward(rec: ShellCommand) -> bool:
+            if not (
                 rec.errexit
                 and rec.depth == 0
-                and rec.pipe_len == 1
                 and not rec.in_condition
                 and not rec.guarded
+                and not rec.status_swallowed
                 and not rec.nested
-                and not protected_before(rec.order)
-                and any(w.record.order > rec.order for w in writes)
             ):
-                self._emit(
-                    "REWARD_CHANNEL_UNSAFE",
-                    "WARNING",
-                    rec,
-                    (
-                        f"`set -e` is active at `{_show(inv.record)}` and the reward file is "
-                        f"written later; a failing run aborts test.sh before any reward is "
-                        f"recorded. Write a default 0 first or add an EXIT trap."
-                    ),
-                    {"variant": "errexit_before_reward", "command": _show(inv.record, 32)},
-                )
-                return
+                return False
+            if id(rec) in runner_ids:
+                reward_follows = any(w.record.order > rec.order for w in writes)
+            else:
+                reward_follows = rec.order < first_write.record.order
+            return reward_follows and not protected_before(rec.order)
 
-        if self.mode != "shared" or first_fallible is None:
+        runner_records = [inv.record for inv in self.runners]
+        exposed = [r for r in (*runner_records, *fallible) if aborts_before_reward(r)]
+        if exposed:
+            rec = next((r for r in exposed if id(r) in runner_ids), exposed[0])
+            if id(rec) not in runner_ids:
+                what = "a failure there"
+            elif rec.pipe_index == rec.pipe_len - 1 or rec.pipefail:
+                what = "a failing run"
+            else:
+                what = "a failing pipeline"
+            self._emit(
+                "REWARD_CHANNEL_UNSAFE",
+                "WARNING",
+                rec,
+                (
+                    f"`set -e` is active at `{_show(rec)}` and the reward file is "
+                    f"written later; {what} aborts test.sh before any reward is "
+                    f"recorded. Write a default 0 first or add an EXIT trap."
+                ),
+                {"variant": "errexit_before_reward", "command": _show(rec, 32)},
+            )
             return
-        first_write = writes[0]
-        if first_write.record.order < first_fallible:
+
+        # Harbor clears /logs/verifier before it runs test.sh, so a stale reward needs either
+        # a reward path elsewhere or a /logs/verifier that the agent image itself provides.
+        if self.mode != "shared" or first_fallible is None:
             return
         if protected_before(first_fallible) or cleared_before(first_fallible):
             return
+        details: dict[str, Any] = {
+            "variant": "stale_reward",
+            "first_fallible_line": fallible[0].line,
+        }
+        for write in writes:
+            paths = _reward_paths(write.record)
+            if not paths or any(_inside(p, ("/logs/verifier",)) for p in paths):
+                continue
+            if write.record.order < first_fallible:
+                break
+            shown = sorted(paths)[0]
+            details.update(reason="reward_outside_logs_verifier", reward_path=shown)
+            self._emit(
+                "REWARD_CHANNEL_UNSAFE",
+                "WARNING",
+                write.record,
+                (
+                    f"The reward file {shown!r} is outside /logs/verifier, is first written "
+                    f"after commands that can fail and is never cleared. Harbor clears only "
+                    f"/logs/verifier before verification, so in shared mode a file the agent "
+                    f"left at that path survives an early exit. Write the reward under "
+                    f"/logs/verifier, or start test.sh with `rm -f` on it or a default 0."
+                ),
+                details,
+            )
+            return
+        if self.agent_logs_line is None or first_write.record.order < first_fallible:
+            return
+        details.update(reason="logs_dir_in_agent_image", dockerfile_line=self.agent_logs_line)
         self._emit(
             "REWARD_CHANNEL_UNSAFE",
             "WARNING",
             first_write.record,
             (
-                "The reward file is first written after commands that can fail and is never "
-                "cleared; in shared mode a reward file left by the agent survives an early "
-                "exit. Start test.sh with `rm -f /logs/verifier/reward*` or a default 0."
+                f"The agent Dockerfile (line {self.agent_logs_line}) puts /logs/verifier in the "
+                f"agent image, and the reward file is first written after commands that can "
+                f"fail and is never cleared. Harbor clears /logs/verifier before verification, "
+                f"but a runner that executes test.sh in place without that cleanup keeps a "
+                f"reward file planted by the agent after an early exit. Start test.sh with "
+                f"`rm -f /logs/verifier/reward*` or a default 0."
             ),
-            {"variant": "stale_reward", "first_fallible_line": fallible[0].line},
+            details,
         )
 
     # -- facts for the Python layer ----------------------------------------------------------
 
-    def python_runner_facts(self) -> tuple[bool | None, Fraction | None, set[str]]:
-        """Return (runner cwd is agent-writable, effective outer timeout, executed scripts)."""
+    def python_runner_facts(self) -> _RunnerFacts:
+        """Return what the Python layer needs to know about how ``test.sh`` runs it."""
         python_runners = [
             inv for inv in self.runners if inv.pytest_args is not None or inv.python is not None
         ]
@@ -1802,19 +2052,81 @@ class _ShellRules:
             if inv.python is not None and inv.python.mode == "script"
         }
         if not python_runners:
-            return None, self.outer, scripts
+            return _RunnerFacts(None, self.outer, scripts, {}, (), self.outer)
         agent_cwd = any(self._agent_cwd(inv) for inv in python_runners)
+        runner_ids = {id(inv) for inv in python_runners}
+        files: dict[str, list[Fraction | None]] = {}
+        dirs: list[tuple[str, Fraction | None]] = []
         budgets: list[Fraction | None] = []
-        for inv in python_runners:
+        for inv in self.invocations:
+            is_runner = id(inv) in runner_ids
+            # A script that is not a test runner (`python /tests/setup.py`) still runs under
+            # its own wrapper, so its file gets that budget.
+            if not is_runner and (inv.python is None or inv.python.mode != "script"):
+                continue
             wraps = [u.seconds for u in inv.wrappers.timeouts if u.seconds is not None]
             wrap = min((w for w in wraps if w > 0), default=None)
             if wrap is None:
-                budgets.append(self.outer)
+                budget = self.outer
             else:
-                budgets.append(wrap if self.outer is None else min(wrap, self.outer))
+                budget = wrap if self.outer is None else min(wrap, self.outer)
+            if is_runner:
+                budgets.append(budget)
+            for target in self._runner_targets(inv):
+                if target.endswith(".py"):
+                    files.setdefault(target, []).append(budget)
+                elif is_runner:
+                    dirs.append((target, budget))
         known = [b for b in budgets if b is not None]
-        effective = max(known) if len(known) == len(budgets) else None
-        return agent_cwd, effective, scripts
+        tightest = min(known) if known else self.outer
+        return _RunnerFacts(agent_cwd, tightest, scripts, files, tuple(dirs), tightest)
+
+    @staticmethod
+    def _runner_targets(inv: _Invocation) -> set[str]:
+        """Absolute files and directories one Python runner covers. ``/`` means everything."""
+        py = inv.python
+        if inv.pytest_args is not None:
+            positionals, ambiguous, _ = _pytest_paths(inv.pytest_args)
+            raw_targets = [p.split("::", 1)[0] for p in positionals]
+            if not raw_targets or ambiguous:
+                raw_targets.append(".")
+        elif py is not None and py.mode == "script":
+            raw_targets = [py.target]
+        else:
+            return {"/"}
+        targets: set[str] = set()
+        for raw in raw_targets:
+            resolved = resolve_paths(raw, inv.cwds)
+            if not resolved or (UNKNOWN_CWD in inv.cwds and not raw.startswith("/")):
+                return {"/"}
+            targets.update(resolved)
+        return targets
+
+
+@dataclass(frozen=True, slots=True)
+class _RunnerFacts:
+    """How ``test.sh`` runs the Python verifier files.
+
+    ``effective`` is the tightest budget of any Python runner. ``files`` and ``dirs`` map the
+    absolute paths each runner was given to that runner's budget, where ``None`` is unbounded.
+    """
+
+    agent_cwd: bool | None
+    effective: Fraction | None
+    scripts: set[str]
+    files: Mapping[str, Sequence[Fraction | None]]
+    dirs: tuple[tuple[str, Fraction | None], ...]
+    fallback: Fraction | None
+
+    def budget_for(self, rel: str) -> Fraction | None:
+        """Outer budget of the runner that executes ``rel``; the tightest one if several do."""
+        path = "/" + rel
+        covering = [*self.files.get(path, ())]
+        covering.extend(budget for root, budget in self.dirs if _inside(path, (root,)))
+        if not covering:
+            return self.fallback
+        known = [b for b in covering if b is not None]
+        return min(known) if known else None
 
 
 def _is_toolchain_entry(path: str) -> bool:
@@ -2670,6 +2982,9 @@ def audit_task_bundle(
         except (UnicodeDecodeError, OSError) as exc:
             findings.append(_unparseable("tests/test.sh", exc))
             coverage["shell"] = "partial"
+    elif shell_path.exists() or _is_link(shell_path):
+        findings.append(_not_a_file("tests/test.sh"))
+        coverage["shell"] = "partial"
     if shell_text is not None:
         try:
             analysis = analyze_shell(
@@ -2678,7 +2993,7 @@ def audit_task_bundle(
                 initial_env=bundle.verifier_env,
                 script_path=f"{_TESTS_DIR}/test.sh",
             )
-            rules = _ShellRules(ctx, analysis, outer)
+            rules = _ShellRules(ctx, analysis, outer, _agent_image_logs_line(bundle.agent_model))
             shell_findings = rules.run()
         except _AUDIT_ERRORS as exc:
             findings.append(_unparseable("tests/test.sh", exc))
@@ -2713,6 +3028,20 @@ def audit_task_bundle(
     py_files = [p for p in _walk_files(root / "tests") if p.suffix == ".py"]
     if py_files:
         coverage["python_grader"] = "complete"
+    elif not shell_path.is_file():
+        findings.append(
+            TaskFinding(
+                kind="UNPARSEABLE_VERIFIER_ARTIFACT",
+                severity="ERROR",
+                file="tests",
+                line=0,
+                message=(
+                    "The task bundle has no verifier scripts under tests/: neither "
+                    "tests/test.sh nor tests/**/*.py exists, so nothing was audited."
+                ),
+                details={"error": "NoVerifierScripts"},
+            )
+        )
     for path in py_files:
         rel = path.relative_to(root).as_posix()
         files_scanned += 1
@@ -2726,11 +3055,12 @@ def audit_task_bundle(
             findings.append(_unparseable(rel, exc))
             coverage["python_grader"] = "partial"
 
-    agent_cwd: bool | None = None
-    effective = outer
-    executed_scripts: set[str] = set()
+    facts = _RunnerFacts(None, outer, set(), {}, (), outer)
     if shell_rules is not None:
-        agent_cwd, effective, executed_scripts = shell_rules.python_runner_facts()
+        facts = shell_rules.python_runner_facts()
+    agent_cwd = facts.agent_cwd
+    effective = facts.effective
+    executed_scripts = facts.scripts
     if agent_cwd is None:
         agent_cwd = _inside(ctx.verifier_initial_workdir, ctx.agent_writable_roots)
 
@@ -2756,12 +3086,15 @@ def audit_task_bundle(
         extra: tuple[str, ...] = ()
         if rel in workers:
             extra = ("IN_PROCESS_SOLVER_IMPORT", "SYS_PATH_AGENT_INSERTION")
+        # Each file is checked against the runner that executes it, so a generous timeout on
+        # one runner never hides an overflow under another.
+        budget = facts.budget_for(rel)
         try:
             harness = audit_grader_source(
                 source,
                 filename=rel,
                 candidate_modules=modules,
-                outer_timeout_s=effective_seconds,
+                outer_timeout_s=None if budget is None else float(budget),
                 agent_roots=ctx.agent_writable_roots,
                 verifier_cwd_is_agent_root=agent_cwd,
                 ignore_rules=extra,
@@ -2771,14 +3104,6 @@ def audit_task_bundle(
             coverage["python_grader"] = "partial"
             continue
         for f in harness:
-            artifact = f.details.get("artifact_path")
-            if (
-                f.kind == "UNGUARDED_ARTIFACT_SYMLINK"
-                and isinstance(artifact, str)
-                and not _inside(posixpath.normpath(artifact), ctx.agent_writable_roots)
-            ):
-                # The path is outside every agent-writable root of this task.
-                continue
             findings.append(
                 TaskFinding(
                     kind=f.kind,

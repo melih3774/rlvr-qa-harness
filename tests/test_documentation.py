@@ -104,7 +104,7 @@ def test_leaky_harbor_task_fixture_cli(capsys: pytest.CaptureFixture[str]) -> No
         "AGENT_WORKDIR_IMPORT_HIJACK (tests/test.sh:4)",
         "EXIT_STATUS_MASKED (tests/test.sh:4)",
         "TIMEOUT_BUDGET_MISMATCH (tests/test.sh:4)",
-        "REWARD_CHANNEL_UNSAFE (tests/test.sh:5)",
+        "REWARD_CHANNEL_UNSAFE (tests/test.sh:4)",
         "UNGUARDED_ARTIFACT_SYMLINK (tests/test_outputs.py:11)",
         "UNSAFE_CANDIDATE_DESERIALIZATION (tests/test_outputs.py:11)",
     ):

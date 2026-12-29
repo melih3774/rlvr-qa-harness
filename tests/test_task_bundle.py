@@ -204,12 +204,56 @@ def test_context_separate_mode_roots_come_from_artifacts(
     assert ctx.verifier_initial_workdir == "/verifier"
 
 
-def test_context_tests_dockerfile_implies_separate_mode(tmp_path: Path) -> None:
-    task = make_task(tmp_path / "t", {"task.toml": "", "tests/Dockerfile": "FROM y\n"})
+def test_context_verifier_environment_table_implies_separate_mode(tmp_path: Path) -> None:
+    task = make_task(
+        tmp_path / "t",
+        {"task.toml": '[verifier.environment]\ndocker_image = "y"\n', "Dockerfile": "FROM x\n"},
+    )
     ctx = build_task_context(task)
     assert ctx.verifier_mode == "separate"
     assert ctx.verifier_initial_workdir == "/"
     assert ctx.agent_writable_roots == ()
+
+
+def test_context_tests_dockerfile_alone_stays_shared(tmp_path: Path) -> None:
+    task = make_task(
+        tmp_path / "t",
+        {
+            "task.toml": "",
+            "environment/Dockerfile": "FROM x\nWORKDIR /app\n",
+            "tests/Dockerfile": "FROM y\nWORKDIR /verifier\n",
+        },
+    )
+    ctx = build_task_context(task)
+    assert ctx.verifier_mode == "shared"
+    assert ctx.verifier_initial_workdir == "/app"
+    assert ctx.agent_writable_roots == ("/app", "/workspace")
+    assert ctx.verifier_dockerfile == task / "tests" / "Dockerfile"
+
+
+@pytest.mark.parametrize("mode", ['"shared"', '"Separate"', '"other"', "1", "false"])
+def test_context_explicit_environment_mode_wins(tmp_path: Path, mode: str) -> None:
+    task = make_task(
+        tmp_path / "t",
+        {
+            "task.toml": (
+                f"[verifier]\nenvironment_mode = {mode}\n"
+                '[verifier.environment]\ndocker_image = "y"\n'
+            ),
+            "environment/Dockerfile": "FROM x\nWORKDIR /app\n",
+            "tests/Dockerfile": "FROM y\nWORKDIR /verifier\n",
+        },
+    )
+    ctx = build_task_context(task)
+    assert ctx.verifier_mode == "shared"
+    assert ctx.verifier_initial_workdir == "/app"
+
+
+def test_context_explicit_separate_needs_no_verifier_environment(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "t", {"task.toml": SEPARATE_TOML, "Dockerfile": "FROM x\n"})
+    ctx = build_task_context(task)
+    assert ctx.verifier_mode == "separate"
+    assert ctx.agent_writable_roots == ("/app/out",)
 
 
 # -- Dockerfile parser -----------------------------------------------------------------------
@@ -360,12 +404,45 @@ def test_clean_bundle_has_no_findings(tmp_path: Path) -> None:
         "shell": "complete",
         "python_grader": "complete",
     }
-    assert audit_task_bundle(make_task(tmp_path / "empty", {"task.toml": ""})).coverage == {
+
+
+def test_bundle_without_verifier_scripts_does_not_pass(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    empty = make_task(tmp_path / "empty", {"task.toml": ""})
+    report = audit_task_bundle(empty)
+    assert report.coverage == {
         "manifest": "complete",
         "dockerfile": "not_applicable",
         "shell": "not_applicable",
         "python_grader": "not_applicable",
     }
+    assert [(f.kind, f.severity, f.file, f.line) for f in report.findings] == [
+        ("UNPARSEABLE_VERIFIER_ARTIFACT", "ERROR", "tests", 0)
+    ]
+    assert report.findings[0].details == {"error": "NoVerifierScripts"}
+    assert "tests/test.sh" in report.findings[0].message
+    assert not report.passed
+    assert main(["task", str(empty)]) == EXIT_QA_FAILED
+    assert "[ERROR] UNPARSEABLE_VERIFIER_ARTIFACT (tests): " in capsys.readouterr().out
+
+    # Files under tests/ that are not verifier scripts do not count.
+    data_only = make_task(
+        tmp_path / "data",
+        {"task.toml": "", "Dockerfile": "FROM x\n", "tests/expected.json": "{}\n"},
+    )
+    assert kinds(audit_task_bundle(data_only)) == ["UNPARSEABLE_VERIFIER_ARTIFACT"]
+
+    for name, files in (
+        ("shell", {"tests/test.sh": SAFE_TEST_SH}),
+        ("python", {"tests/test_outputs.py": SAFE_TEST_PY}),
+        ("nested", {"tests/unit/test_outputs.py": SAFE_TEST_PY}),
+    ):
+        ok = audit_task_bundle(make_task(tmp_path / name, {"task.toml": "", **files}))
+        assert ok.findings == (), name
+
+    quiet = audit_task_bundle(empty, ignore_rules=["UNPARSEABLE_VERIFIER_ARTIFACT"])
+    assert quiet.passed
 
 
 # -- UNPARSEABLE_VERIFIER_ARTIFACT -----------------------------------------------------------
@@ -661,6 +738,120 @@ def test_exit_status_masked_negative(tmp_path: Path, script: str) -> None:
     assert of_kind(report, "EXIT_STATUS_MASKED") == []
 
 
+R = "/logs/verifier/reward.txt"
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        # `if` and `&&` branch on the status of `tee`, not of pytest.
+        f"if pytest /tests/t.py | tee run.log; then echo 1 > {R}; else echo 0 > {R}; fi\n",
+        f"if ! pytest /tests/t.py | tee run.log; then echo 0 > {R}; exit 1; fi\necho 1 > {R}\n",
+        f"pytest /tests/t.py | tee run.log && echo 1 > {R} || echo 0 > {R}\n",
+        f"set -e\nif timeout 60 pytest /tests/t.py 2>&1 | tee run.log; then\n  echo 1 > {R}\n"
+        f"else\n  echo 0 > {R}\nfi\n",
+    ],
+)
+def test_exit_status_masked_pipeline_in_condition(tmp_path: Path, script: str) -> None:
+    found = [f for f in shell_task(tmp_path, script).findings if f.kind == "EXIT_STATUS_MASKED"]
+    assert [(f.severity, f.details["variant"]) for f in found] == [("ERROR", "pipeline")]
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        f"set -o pipefail\nif pytest /tests/t.py | tee run.log; then echo 1 > {R}; "
+        f"else echo 0 > {R}; fi\n",
+        f"if pytest /tests/t.py | tee run.log; [ ${{PIPESTATUS[0]}} -eq 0 ]; then echo 1 > {R}; "
+        f"else echo 0 > {R}; fi\n",
+        # `|| true` discards the status and the log decides.
+        f"pytest /tests/t.py | tee run.log || true\n"
+        f"if grep -q failed run.log; then echo 0 > {R}; else echo 1 > {R}; fi\n",
+    ],
+)
+def test_exit_status_masked_pipeline_in_condition_negative(tmp_path: Path, script: str) -> None:
+    assert of_kind(shell_task(tmp_path, script), "EXIT_STATUS_MASKED") == []
+
+
+@pytest.mark.parametrize(
+    ("script", "overwritten"),
+    [
+        # The failure branch does not leave, so the last line overwrites its 0.
+        (f"pytest /tests/t.py || echo 0 > {R}\necho 1 > {R}\n", 1),
+        (f"set -e\npytest /tests/t.py || echo 0 > {R}\necho 1 > {R}\n", 2),
+        (f"pytest /tests/t.py || {{ echo 0 > {R}; }}\necho 1 > {R}\n", 1),
+        (f"if ! pytest /tests/t.py; then\n  echo 0 > {R}\nfi\necho 1 > {R}\n", 2),
+        (f"pytest /tests/t.py\nif [ $? -ne 0 ]; then echo 0 > {R}; fi\necho 1 > {R}\n", 2),
+        (f"trap 'echo 0 > {R}' ERR\npytest /tests/t.py\necho 1 | tee {R}\n", None),
+        # The status is tested, but no branch records anything.
+        (f"if pytest /tests/t.py; then echo passed; fi\necho 1 > {R}\n", None),
+        (f"pytest /tests/t.py && echo passed\necho 1 > {R}\n", None),
+        (f"set -e\nset +e\npytest /tests/t.py\necho 1 > {R}\n", None),
+        # `exit` leaves only the subshell and `return` only the function.
+        (f"( cd /tests && pytest t.py || exit 1 )\necho 1 > {R}\n", None),
+        (f"run() {{ pytest /tests/t.py || return 1; }}\nrun\necho 1 > {R}\n", None),
+        (f"pytest /tests/t.py || echo failed | (cat; exit 1)\necho 1 > {R}\n", None),
+    ],
+)
+def test_exit_status_masked_fallthrough_to_unconditional_reward(
+    tmp_path: Path, script: str, overwritten: int | None
+) -> None:
+    found = [f for f in shell_task(tmp_path, script).findings if f.kind == "EXIT_STATUS_MASKED"]
+    assert [(f.severity, f.details["variant"]) for f in found] == [
+        ("ERROR", "unconditional_reward")
+    ]
+    assert found[0].details.get("overwritten_line") == overwritten
+    if overwritten is not None:
+        assert f"line {overwritten} is overwritten" in found[0].message
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        # The failure branch leaves the script.
+        f"pytest /tests/t.py || exit 1\necho 1 > {R}\n",
+        f"pytest /tests/t.py || {{ echo 0 > {R}; exit 1; }}\necho 1 > {R}\n",
+        f"if ! pytest /tests/t.py; then echo 0 > {R}; exit 1; fi\necho 1 > {R}\n",
+        f"fail() {{ echo 0 > {R}; exit 1; }}\npytest /tests/t.py || fail\necho 1 > {R}\n",
+        # A saved status decides later.
+        f"set -e\nrc=0\npytest /tests/t.py || rc=$?\n"
+        f'if [ "$rc" -ne 0 ]; then echo 0 > {R}; exit "$rc"; fi\necho 1 > {R}\n',
+        f'pytest /tests/t.py || failed=1\necho 1 > {R}\n[ -z "$failed" ] || echo 0 > {R}\n',
+        # The output is graded and the script leaves on a failure.
+        f"pytest /tests/t.py > /tmp/out 2>&1\n"
+        f"if grep -q FAILED /tmp/out; then echo 0 > {R}; exit 0; fi\necho 1 > {R}\n",
+        # `set -e` or an exiting ERR trap stops a failing run first.
+        f"set -e\npytest /tests/t.py\necho 1 > {R}\n",
+        f"set -eo pipefail\npytest /tests/t.py | tee run.log\necho 1 > {R}\n",
+        f"trap 'echo 0 > {R}; exit 1' ERR\npytest /tests/t.py\necho 1 > {R}\n",
+        # The write of 1 is conditional or does not replace the recorded failure.
+        f"pytest /tests/t.py && {{ echo 1 > {R}; }}\n",
+        f"ok() {{ echo 1 > {R}; }}\npytest /tests/t.py && ok\n",
+        f"pytest /tests/t.py || echo 0 > {R}\necho 1 >> {R}\n",
+        f"echo 1 > {R}\npytest /tests/t.py || echo 0 > {R}\n",
+        # A bare `exec` only redirects.
+        f"pytest /tests/t.py || exit 1\nexec 3>&1\necho 1 > {R}\n",
+        # Under `set -e` a failing subshell or function call ends the script.
+        f"set -e\n( cd /tests && pytest t.py || exit 1 )\necho 1 > {R}\n",
+        f"set -e\nrun() {{ pytest /tests/t.py || return 1; }}\nrun\necho 1 > {R}\n",
+        # The caller checks the function or subshell status and leaves.
+        f"run() {{ pytest /tests/t.py || return 1; }}\nrun || exit 1\necho 1 > {R}\n",
+        f"( pytest /tests/t.py || exit 1 ) || exit 1\necho 1 > {R}\n",
+        f"fail() {{ echo 0 > {R}; exit 1; }}\nrun() {{ pytest /tests/t.py || fail; }}\nrun\n"
+        f"echo 1 > {R}\n",
+    ],
+)
+def test_exit_status_masked_fallthrough_negative(tmp_path: Path, script: str) -> None:
+    assert of_kind(shell_task(tmp_path, script), "EXIT_STATUS_MASKED") == []
+
+
+def test_exit_status_masked_bare_exec_is_not_an_exit(tmp_path: Path) -> None:
+    script = f"pytest /tests/t.py || echo 0 > {R}\nexec 3>&1\necho 1 > {R}\n"
+    assert of_kind(shell_task(tmp_path, script), "EXIT_STATUS_MASKED") == [
+        ("tests/test.sh", 1, "ERROR")
+    ]
+
+
 # -- REWARD_CHANNEL_UNSAFE -------------------------------------------------------------------
 
 CANONICAL_TEST_SH = """#!/bin/bash
@@ -719,24 +910,191 @@ def test_reward_channel_negative(tmp_path: Path, script: str) -> None:
     assert of_kind(report, "REWARD_CHANNEL_UNSAFE") == []
 
 
-def test_reward_channel_stale_reward_in_shared_mode_only(tmp_path: Path) -> None:
-    shared = shell_task(tmp_path / "shared", CANONICAL_TEST_SH)
+LOGS_DOCKERFILE = SHARED_DOCKERFILE + "RUN mkdir -p /logs/verifier && chmod 777 /logs/verifier\n"
+
+
+def test_reward_channel_canonical_harbor_template_is_quiet(tmp_path: Path) -> None:
+    # Harbor clears /logs/verifier before it runs test.sh, so the stock template is safe.
+    for name, toml in (("shared", ""), ("separate", SEPARATE_TOML)):
+        report = shell_task(tmp_path / name, CANONICAL_TEST_SH, toml=toml)
+        assert report.findings == (), name
+
+
+@pytest.mark.parametrize(
+    "dockerfile",
+    [
+        LOGS_DOCKERFILE,
+        SHARED_DOCKERFILE + "RUN mkdir -p /logs/{agent,verifier}\n",
+        SHARED_DOCKERFILE + "RUN apt-get update && chown -R agent:agent /logs\n",
+        SHARED_DOCKERFILE + "RUN install -d -m 0777 /logs/verifier\n",
+        SHARED_DOCKERFILE + "RUN echo 1 > /logs/verifier/reward.txt\n",
+        SHARED_DOCKERFILE + "COPY seed/ /logs/verifier/\n",
+        "FROM python:3.12-slim\nWORKDIR /logs/verifier\nWORKDIR /app\n",
+        "FROM x AS base\nRUN mkdir -p /logs/verifier\nFROM base\nWORKDIR /app\n",
+    ],
+)
+def test_reward_channel_stale_reward_when_agent_image_has_logs_dir(
+    tmp_path: Path, dockerfile: str
+) -> None:
+    shared = shell_task(tmp_path / "shared", CANONICAL_TEST_SH, dockerfile=dockerfile)
     found = [f for f in shared.findings if f.kind == "REWARD_CHANNEL_UNSAFE"]
     assert [(f.line, f.severity, f.details["variant"]) for f in found] == [
         (12, "WARNING", "stale_reward")
     ]
+    assert found[0].details["reason"] == "logs_dir_in_agent_image"
+    assert found[0].details["first_fallible_line"] == 2
+    assert "Harbor clears /logs/verifier before verification" in found[0].message
     assert kinds(shared) == ["REWARD_CHANNEL_UNSAFE"]
 
-    separate = shell_task(tmp_path / "separate", CANONICAL_TEST_SH, toml=SEPARATE_TOML)
+    separate = shell_task(
+        tmp_path / "separate", CANONICAL_TEST_SH, dockerfile=dockerfile, toml=SEPARATE_TOML
+    )
     assert separate.findings == ()
+
+
+def test_reward_channel_stale_reward_reports_the_dockerfile_line(tmp_path: Path) -> None:
+    report = shell_task(tmp_path, CANONICAL_TEST_SH, dockerfile=LOGS_DOCKERFILE)
+    (finding,) = report.findings
+    assert finding.details["dockerfile_line"] == 3
+    assert "(line 3)" in finding.message
+
+
+@pytest.mark.parametrize(
+    "dockerfile",
+    [
+        SHARED_DOCKERFILE + "RUN mkdir -p /var/logs/verifier /app/logs /logs/agent\n",
+        SHARED_DOCKERFILE + "RUN ls /logs/verifier || true\n",
+        SHARED_DOCKERFILE + "RUN rm -rf /logs/verifier\n",
+        SHARED_DOCKERFILE + "COPY logs/ /app/logs/verifier/\n",
+        "FROM x AS scratchpad\nRUN mkdir -p /logs/verifier\nFROM x\nWORKDIR /app\n",
+    ],
+)
+def test_reward_channel_ignores_unrelated_logs_paths(tmp_path: Path, dockerfile: str) -> None:
+    report = shell_task(tmp_path, CANONICAL_TEST_SH, dockerfile=dockerfile)
+    assert of_kind(report, "REWARD_CHANNEL_UNSAFE") == []
+
+
+def test_reward_channel_stale_reward_cleared_or_defaulted(tmp_path: Path) -> None:
     for name, prefix in (
         ("cleared", "rm -f /logs/verifier/reward.txt /logs/verifier/reward.json\n"),
         ("glob", "rm -rf /logs/verifier/*\n"),
         ("default", "echo 0 > /logs/verifier/reward.txt\n"),
         ("trap", "trap 'echo 0 > /logs/verifier/reward.txt' EXIT\n"),
     ):
-        report = shell_task(tmp_path / name, "#!/bin/bash\n" + prefix + CANONICAL_TEST_SH)
+        report = shell_task(
+            tmp_path / name,
+            "#!/bin/bash\n" + prefix + CANONICAL_TEST_SH,
+            dockerfile=LOGS_DOCKERFILE,
+        )
         assert of_kind(report, "REWARD_CHANNEL_UNSAFE") == [], name
+
+
+@pytest.mark.parametrize(
+    ("script", "line", "path"),
+    [
+        (
+            "cd /tests\npytest t.py\necho $? > /app/reward.txt\n",
+            3,
+            "/app/reward.txt",
+        ),
+        (
+            "cd /tmp\npytest /tests/t.py\n"
+            "if [ $? -eq 0 ]; then echo 1 > reward.json; else echo 0 > reward.json; fi\n",
+            3,
+            "/tmp/reward.json",
+        ),
+        (
+            "cd /tests\npytest t.py\necho $? | tee /tmp/reward.txt\n",
+            3,
+            "/tmp/reward.txt",
+        ),
+    ],
+)
+def test_reward_channel_stale_reward_outside_logs_verifier(
+    tmp_path: Path, script: str, line: int, path: str
+) -> None:
+    shared = shell_task(tmp_path / "shared", script)
+    found = [f for f in shared.findings if f.kind == "REWARD_CHANNEL_UNSAFE"]
+    assert [(f.line, f.severity, f.details["variant"]) for f in found] == [
+        (line, "WARNING", "stale_reward")
+    ]
+    assert found[0].details["reason"] == "reward_outside_logs_verifier"
+    assert found[0].details["reward_path"] == path
+    assert "Harbor clears only /logs/verifier" in found[0].message
+
+    separate = shell_task(tmp_path / "separate", script, toml=SEPARATE_TOML)
+    assert of_kind(separate, "REWARD_CHANNEL_UNSAFE") == []
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "rm -f /app/reward.txt\ncd /tests\npytest t.py\necho $? > /app/reward.txt\n",
+        "echo 0 > /app/reward.txt\ncd /tests\npytest t.py\necho $? > /app/reward.txt\n",
+        "cd /tests\npytest t.py\necho $? > /logs/verifier/reward.txt\n",
+        # The target is not known statically.
+        'cd /tests\npytest t.py\necho $? > "$REWARD_FILE"\n',
+        # Nothing can fail before the first write.
+        "echo 0 > /app/reward.txt\ncd /tests\npytest t.py && echo 1 > /app/reward.txt\n",
+    ],
+)
+def test_reward_channel_stale_reward_outside_negative(tmp_path: Path, script: str) -> None:
+    assert of_kind(shell_task(tmp_path, script), "REWARD_CHANNEL_UNSAFE") == []
+
+
+@pytest.mark.parametrize(
+    ("script", "line"),
+    [
+        # A pipeline is one statement under `set -e`.
+        (
+            "set -e\ncd /tests\ntimeout 60 python -I -m pytest /tests/t.py | tee /tmp/log\n"
+            "echo 1 > /logs/verifier/reward.txt\n",
+            3,
+        ),
+        (
+            "set -eo pipefail\ncd /tests\npytest t.py | tee /tmp/log\n"
+            "echo 1 > /logs/verifier/reward.txt\n",
+            3,
+        ),
+        # Any fallible command before the first write aborts the script the same way.
+        (
+            "set -e\napt-get update\ncd /tests\npytest t.py || rc=$?\n"
+            'echo "${rc:-0}" > /logs/verifier/reward.txt\n',
+            2,
+        ),
+        # The runner is the better anchor when both qualify.
+        (
+            "set -e\napt-get update\ncd /tests\npytest t.py\necho 1 > /logs/verifier/reward.txt\n",
+            4,
+        ),
+    ],
+)
+def test_reward_channel_errexit_covers_pipelines_and_setup_commands(
+    tmp_path: Path, script: str, line: int
+) -> None:
+    for name, toml in (("shared", ""), ("separate", SEPARATE_TOML)):
+        report = shell_task(tmp_path / name, script, toml=toml)
+        found = [f for f in report.findings if f.kind == "REWARD_CHANNEL_UNSAFE"]
+        assert [(f.line, f.severity, f.details["variant"]) for f in found] == [
+            (line, "WARNING", "errexit_before_reward")
+        ]
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        # A fallible command after the reward is written cannot lose it.
+        "set -e\ncd /tests\npytest t.py || rc=$?\n"
+        'echo "${rc:-0}" > /logs/verifier/reward.txt\ncp /tmp/log /logs/verifier/\n',
+        "set -e\napt-get update || true\ncd /tests\npytest t.py || rc=$?\n"
+        'echo "${rc:-0}" > /logs/verifier/reward.txt\n',
+        "set -e\nif ! apt-get update; then echo skipped; fi\ncd /tests\npytest t.py || rc=$?\n"
+        'echo "${rc:-0}" > /logs/verifier/reward.txt\n',
+        "set +e\napt-get update\ncd /tests\npytest t.py\necho $? > /logs/verifier/reward.txt\n",
+    ],
+)
+def test_reward_channel_errexit_negative_for_guarded_setup(tmp_path: Path, script: str) -> None:
+    assert of_kind(shell_task(tmp_path, script), "REWARD_CHANNEL_UNSAFE") == []
 
 
 def test_partial_shell_coverage_abstains_from_absence_based_warnings(tmp_path: Path) -> None:
@@ -824,8 +1182,76 @@ def test_effective_outer_timeout_feeds_python_timeout_rule(tmp_path: Path) -> No
     assert plain.effective_outer_timeout_s == 120.0
     assert of_kind(plain, "INNER_TIMEOUT_OVERFLOW") == []
 
+    # The report carries the tightest runner budget; each file is checked against its own.
     mixed = run("mixed", "cd /tests\ntimeout 60 pytest a.py\npytest test_outputs.py\n")
-    assert mixed.effective_outer_timeout_s == 120.0
+    assert mixed.effective_outer_timeout_s == 60.0
+    assert of_kind(mixed, "INNER_TIMEOUT_OVERFLOW") == []
+
+
+def test_python_timeout_rule_uses_the_budget_of_each_runner(tmp_path: Path) -> None:
+    def py(seconds: int) -> str:
+        return (
+            "import subprocess\n\ndef test_x():\n"
+            f"    subprocess.run(['true'], timeout={seconds}, check=True)\n"
+        )
+
+    def overflow(
+        name: str, script: str, files: dict[str, str | bytes], toml: str = ""
+    ) -> list[str]:
+        task = make_task(
+            tmp_path / name,
+            {"task.toml": toml, "environment/Dockerfile": SHARED_DOCKERFILE, **files},
+        )
+        task.joinpath("tests", "test.sh").write_bytes(script.encode())
+        report = audit_task_bundle(task)
+        return [f.file for f in report.findings if f.kind == "INNER_TIMEOUT_OVERFLOW"]
+
+    outer = "[verifier]\ntimeout_sec = 900.0\n"
+    pair: dict[str, str | bytes] = {"tests/setup.py": py(400), "tests/test_outputs.py": py(90)}
+
+    # A generous timeout on one runner no longer hides the overflow under another.
+    two: dict[str, str | bytes] = {"tests/run_checks.py": py(400), "tests/test_outputs.py": py(90)}
+    script = "timeout 600 python /tests/run_checks.py\ntimeout 30 pytest /tests/test_outputs.py\n"
+    assert overflow("runners", script, two, outer) == ["tests/test_outputs.py"]
+    # A setup script is not a test runner, but its file still gets the budget it runs under.
+    script = "timeout 600 python /tests/setup.py\ntimeout 30 pytest /tests/test_outputs.py\n"
+    assert overflow("masked", script, pair, outer) == ["tests/test_outputs.py"]
+    swapped = "timeout 30 python /tests/setup.py\ntimeout 600 pytest /tests/test_outputs.py\n"
+    assert overflow("swapped", swapped, pair, outer) == ["tests/setup.py"]
+
+    # Without an outer timeout, an unwrapped runner leaves the wrapped one checked.
+    script = "python /tests/setup.py\ntimeout 30 pytest /tests/test_outputs.py\n"
+    assert overflow("unwrapped", script, pair) == ["tests/test_outputs.py"]
+
+    # A file run twice is held to the tighter budget; relative paths follow `cd`.
+    twice = (
+        "cd /tests\ntimeout 600 pytest test_outputs.py\ntimeout 30 pytest test_outputs.py::test_x\n"
+    )
+    assert overflow("twice", twice, {"tests/test_outputs.py": py(90)}, outer) == [
+        "tests/test_outputs.py"
+    ]
+
+    # Directory targets and bare `pytest` cover every file below them.
+    nested: dict[str, str | bytes] = {
+        "tests/unit/test_a.py": py(90),
+        "tests/slow/test_b.py": py(90),
+        "tests/helpers.py": py(90),
+    }
+    by_dir = "timeout 30 pytest /tests/unit\ntimeout 600 pytest /tests/slow\n"
+    assert overflow("by_dir", by_dir, nested, outer) == ["tests/helpers.py", "tests/unit/test_a.py"]
+    suite = "cd /tests\ntimeout 600 pytest\ntimeout 30 pytest unit/test_a.py\n"
+    assert overflow("suite", suite, nested, outer) == ["tests/unit/test_a.py"]
+    roomy = "timeout 600 pytest /tests\n"
+    assert overflow("roomy", roomy, nested, outer) == []
+    tight = "timeout 30 python -m pytest /tests\n"
+    assert sorted(overflow("tight", tight, nested, outer)) == sorted(nested)
+
+    # The scalar on the report is the tightest known budget.
+    script = "timeout 600 python /tests/run_checks.py\ntimeout 30 pytest /tests/test_outputs.py\n"
+    task = make_task(tmp_path / "scalar", {"task.toml": outer, "tests/test.sh": script})
+    assert audit_task_bundle(task).effective_outer_timeout_s == 30.0
+    unbounded = make_task(tmp_path / "unbounded", {"task.toml": "", "tests/test.sh": script[12:]})
+    assert audit_task_bundle(unbounded).effective_outer_timeout_s == 30.0
 
 
 # -- ENV_SECRET_EXPOSED_TO_AGENT -------------------------------------------------------------
@@ -941,7 +1367,7 @@ ROOT_FILES: dict[str, str | bytes] = {
     "solve.sh": "#!/bin/bash\necho solved\n",
     "solution/solve.py": "print('answer')\n",
     "tests/test.sh": "cd /tests\npytest /tests/test_outputs.py\n",
-    "tests/test_outputs.py": "def test_x():\n    assert True\n",
+    "tests/test_outputs.py": "def test_x():\n    assert 1 + 1 == 2\n",
     "app/main.py": "print('app')\n",
 }
 
@@ -1029,12 +1455,12 @@ def test_dockerfile_leak_byte_identical_copy_in_environment_context(tmp_path: Pa
         "task.toml": "",
         "environment/Dockerfile": "FROM x\nWORKDIR /app\nCOPY . /app/\n",
         "environment/ref/impl.py": oracle,
-        "environment/checks.py": "def test_x():\n    assert True\n" + FILLER,
+        "environment/checks.py": "def test_x():\n    assert 1 + 1 == 2\n" + FILLER,
         "environment/tiny.py": "x = 1\n",
         "environment/main.py": "print('different')\n" + FILLER,
         "solution/solve.py": oracle,
         "solution/tiny.py": "x = 1\n",
-        "tests/test_outputs.py": "def test_x():\n    assert True\n" + FILLER,
+        "tests/test_outputs.py": "def test_x():\n    assert 1 + 1 == 2\n" + FILLER,
         "tests/data.json": "print('different')\n" + FILLER,
         "tests/Dockerfile.unused": "FROM x\nCOPY . /tests\n",
     }
@@ -1054,7 +1480,7 @@ def test_dockerfile_leak_never_checks_verifier_dockerfile(tmp_path: Path) -> Non
         {
             "task.toml": "",
             "tests/Dockerfile": "FROM x\nCOPY . /tests\n",
-            "tests/test_outputs.py": "def test_x():\n    assert True\n",
+            "tests/test_outputs.py": "def test_x():\n    assert 1 + 1 == 2\n",
         },
     )
     assert leak_findings(task) == []
@@ -1136,7 +1562,8 @@ def test_spawned_worker_files_skip_in_process_rules(tmp_path: Path) -> None:
 
     unspawned = audit_task_bundle(
         make_task(
-            tmp_path / "b", {**base, "tests/test_outputs.py": "def test_x():\n    assert 1\n"}
+            tmp_path / "b",
+            {**base, "tests/test_outputs.py": "def test_x():\n    assert 1 + 1 == 2\n"},
         )
     )
     assert kinds(unspawned, file="tests/worker.py") == [
@@ -1294,7 +1721,7 @@ def test_cli_task_exit_codes_and_human_output(
         tmp_path / "warn",
         {
             "task.toml": "",
-            "environment/Dockerfile": SHARED_DOCKERFILE,
+            "environment/Dockerfile": LOGS_DOCKERFILE,
             "tests/test.sh": CANONICAL_TEST_SH,
         },
     )
@@ -1348,7 +1775,7 @@ def test_cli_task_json_envelope_for_dataset(
         "tasks",
     ]
     assert payload["schema_version"] == "1.0"
-    assert payload["tool_version"] == "0.2.0"
+    assert payload["tool_version"] == "0.2.1"
     assert payload["command"] == "task"
     assert payload["target"] == root.as_posix()
     assert payload["passed"] is False
@@ -1481,7 +1908,12 @@ def test_manifest_layer_never_raises(tmp_path: Path, toml: str) -> None:
     ],
 )
 def test_dockerfile_layer_never_raises(tmp_path: Path, dockerfile: str) -> None:
-    files: dict[str, str | bytes] = {"task.toml": "", "Dockerfile": dockerfile, "app/x": "y"}
+    files: dict[str, str | bytes] = {
+        "task.toml": "",
+        "Dockerfile": dockerfile,
+        "app/x": "y",
+        "tests/test.sh": SAFE_TEST_SH,
+    }
     report = audit_task_bundle(make_task(tmp_path / "t", files))
     assert report.findings == ()
 
@@ -1504,9 +1936,33 @@ def test_slow_patterns_stay_bounded(tmp_path: Path) -> None:
 def test_odd_filesystem_shapes(tmp_path: Path) -> None:
     task = make_task(tmp_path / "t", {"tests": "a file, not a directory", "environment": "file"})
     (task / "task.toml").mkdir()
-    assert audit_task_bundle(task).findings == ()
-    other = make_task(tmp_path / "o", {"task.toml": "", "tests/test.sh/inner.py": "x = 1\n"})
-    assert audit_task_bundle(other).coverage["shell"] == "not_applicable"
+    report = audit_task_bundle(task)
+    assert [(f.kind, f.severity, f.file, f.details["error"]) for f in report.findings] == [
+        ("UNPARSEABLE_VERIFIER_ARTIFACT", "ERROR", "task.toml", "NotARegularFile"),
+        ("UNPARSEABLE_VERIFIER_ARTIFACT", "ERROR", "tests", "NoVerifierScripts"),
+    ]
+    assert report.coverage["manifest"] == "partial"
+    assert not report.passed
+    assert discover_task_dirs(task) == (task,)
+    assert main(["task", str(task)]) == EXIT_QA_FAILED
+    assert main(["task", str(tmp_path), "--dataset"]) == EXIT_QA_FAILED
+
+    # A directory named test.sh is not a verifier script, even with Python files inside it.
+    other = audit_task_bundle(
+        make_task(tmp_path / "o", {"task.toml": "", "tests/test.sh/inner.py": "x = 1\n"})
+    )
+    assert [(f.file, f.details["error"]) for f in other.findings] == [
+        ("tests/test.sh", "NotARegularFile")
+    ]
+    assert other.coverage["shell"] == "partial"
+    assert not other.passed
+
+    bare = make_task(tmp_path / "b", {"task.toml": ""})
+    (bare / "tests" / "test.sh").mkdir(parents=True)
+    assert [(f.file, f.details["error"]) for f in audit_task_bundle(bare).findings] == [
+        ("tests/test.sh", "NotARegularFile"),
+        ("tests", "NoVerifierScripts"),
+    ]
 
 
 def test_unexpected_failure_in_one_task_does_not_stop_the_batch(
@@ -1812,7 +2268,7 @@ def test_dockerfile_starter_mirrors_ignored_unless_deleted_in_layer(tmp_path: Pa
             "solution/core.py": solved_impl,
             "tests/Dockerfile": "FROM x\nCOPY . /tests\n",
             "tests/baseline/types.py": unchanged_starter,
-            "tests/test_core.py": "def test_ok():\n    assert True\n" + FILLER,
+            "tests/test_core.py": "def test_ok():\n    assert 1 + 1 == 2\n" + FILLER,
         },
     )
     assert leak_findings(clean_separate) == []
@@ -1828,7 +2284,7 @@ def test_dockerfile_starter_mirrors_ignored_unless_deleted_in_layer(tmp_path: Pa
             "environment/setup_challenge.py": setup_gen,
             "tests/Dockerfile": "FROM x\nCOPY . /tests\n",
             "tests/setup_challenge.py": setup_gen,
-            "tests/test_out.py": "def test_ok():\n    assert True\n" + FILLER,
+            "tests/test_out.py": "def test_ok():\n    assert 1 + 1 == 2\n" + FILLER,
         },
     )
     assert leak_findings(layer_deleted_mirror) == [(3, "WARNING", "layer_history")]
