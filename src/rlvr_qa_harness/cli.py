@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Sequence
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, NoReturn, get_args
 
@@ -81,8 +83,8 @@ def _cmd_rubric(args: argparse.Namespace) -> int:
         slip_verdicts,
         slips=slips,
         noop_verdicts=noop,
-        max_noop_ratio=float(args.max_noop_ratio),
-        max_cascade_multiplier=float(args.max_cascade_multiplier),
+        max_noop_ratio=args.max_noop_ratio,
+        max_cascade_multiplier=args.max_cascade_multiplier,
         ignore_rules=ignore,
     )
     gate_ok = _check_gate(
@@ -257,6 +259,49 @@ class _CleanArgumentParser(argparse.ArgumentParser):
         raise _CliArgumentError(message)
 
 
+def _finite_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid number: {text!r}") from None
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"must be a finite number, got {text!r}")
+    return value
+
+
+def _non_negative_float(text: str) -> float:
+    value = _finite_float(text)
+    if value < 0.0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {text!r}")
+    return value
+
+
+def _positive_float(text: str) -> float:
+    value = _finite_float(text)
+    if value <= 0.0:
+        raise argparse.ArgumentTypeError(f"must be > 0, got {text!r}")
+    return value
+
+
+def _non_negative_threshold(text: str) -> Decimal:
+    """Parse a rubric threshold exactly, so digits beyond float precision still count."""
+    _non_negative_float(text)
+    try:
+        return Decimal(text.strip())
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError(f"invalid number: {text!r}") from None
+
+
+def _non_negative_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid integer: {text!r}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {text!r}")
+    return value
+
+
 def _check_gate(severities: Sequence[FindingSeverity], *, strict_warnings: bool) -> bool:
     if any(sev == "ERROR" for sev in severities):
         return False
@@ -320,8 +365,8 @@ def _build_parser() -> _CleanArgumentParser:
 
     p_rub = sub.add_parser("rubric", help="Audit a JSON rubric [slip x criterion] fault matrix.")
     p_rub.add_argument("matrix_json", help="Path to rubric fault-matrix JSON file.")
-    p_rub.add_argument("--max-noop-ratio", type=float, default=0.20)
-    p_rub.add_argument("--max-cascade-multiplier", type=float, default=2.0)
+    p_rub.add_argument("--max-noop-ratio", type=_non_negative_threshold, default=0.20)
+    p_rub.add_argument("--max-cascade-multiplier", type=_non_negative_threshold, default=2.0)
     _add_ignore_argument(p_rub)
     p_rub.add_argument("--strict-warnings", action="store_true")
     p_rub.add_argument("--json", dest="as_json", action="store_true")
@@ -335,7 +380,7 @@ def _build_parser() -> _CleanArgumentParser:
         choices=("auto", "builtin", "libreoffice"),
         default="auto",
     )
-    p_xlsx.add_argument("--tolerance", type=float, default=1e-6)
+    p_xlsx.add_argument("--tolerance", type=_non_negative_float, default=1e-6)
     p_xlsx.add_argument("--no-coupling-check", action="store_true")
     p_xlsx.add_argument("--strict-warnings", action="store_true")
     p_xlsx.add_argument("--json", dest="as_json", action="store_true")
@@ -345,7 +390,7 @@ def _build_parser() -> _CleanArgumentParser:
     p_grd.add_argument("-m", "--candidate-module", dest="candidate_modules", action="append")
     p_grd.add_argument(
         "--outer-timeout",
-        type=float,
+        type=_positive_float,
         default=None,
         help="Outer container/supervisor verifier timeout in seconds.",
     )
@@ -366,7 +411,7 @@ def _build_parser() -> _CleanArgumentParser:
     p_task.add_argument("-m", "--candidate-module", dest="candidate_modules", action="append")
     p_task.add_argument(
         "--outer-timeout",
-        type=float,
+        type=_positive_float,
         default=None,
         help="Override [verifier].timeout_sec from task.toml, in seconds.",
     )
@@ -376,8 +421,8 @@ def _build_parser() -> _CleanArgumentParser:
 
     p_cnf = sub.add_parser("cnf", help="Solve a DIMACS CNF instance with MiniCDCL.")
     p_cnf.add_argument("dimacs_path", help="Path to DIMACS .cnf file.")
-    p_cnf.add_argument("--max-conflicts", type=int, default=20_000)
-    p_cnf.add_argument("--time-limit", type=float, default=2.0)
+    p_cnf.add_argument("--max-conflicts", type=_non_negative_int, default=20_000)
+    p_cnf.add_argument("--time-limit", type=_positive_float, default=2.0)
     p_cnf.add_argument("--fail-if-sat", action="store_true")
     p_cnf.add_argument("--fail-on-budget", action="store_true")
     p_cnf.add_argument("--json", dest="as_json", action="store_true")

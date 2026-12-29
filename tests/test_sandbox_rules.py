@@ -371,6 +371,223 @@ def helper() -> None:
 
 
 @pytest.mark.parametrize(
+    ("value", "fires"),
+    [
+        ("True", True),
+        ("1", True),
+        ("0.5", True),
+        ('"nonempty"', True),
+        ('b"x"', True),
+        ('True, "message"', True),
+        ("False", False),
+        ("0", False),
+        ('""', False),
+        ("None", False),
+        ("1 + 1 == 2", False),
+        ("x == 1", False),
+    ],
+)
+def test_constant_assert_fires_only_on_truthy_constants(value: str, fires: bool) -> None:
+    findings = _new(f"def test_a(x: int = 1) -> None:\n    assert {value}\n", prelude="")
+    assert [(f.line, f.kind, f.severity) for f in findings] == (
+        [(2, VACUOUS, "ERROR")] if fires else []
+    )
+    assert [f.details for f in findings] == (
+        [{"variant": "constant_assert", "test": "test_a"}] if fires else []
+    )
+
+
+@pytest.mark.parametrize(
+    "attr",
+    [
+        "exists",
+        "is_file",
+        "is_dir",
+        "is_symlink",
+        "is_mount",
+        "is_socket",
+        "is_fifo",
+        "is_absolute",
+        "isfile",
+        "isdir",
+        "islink",
+        "lexists",
+        "isdigit",
+        "isnumeric",
+        "isdecimal",
+        "isalpha",
+        "isalnum",
+        "isascii",
+        "isspace",
+        "islower",
+        "isupper",
+        "istitle",
+        "isidentifier",
+        "isprintable",
+        "startswith",
+        "endswith",
+        "close",
+        "flush",
+    ],
+)
+def test_uncalled_method_assert_fires_and_called_method_is_silent(attr: str) -> None:
+    findings = _new(f"def test_a(value) -> None:\n    assert value.{attr}\n", prelude="")
+    assert [(f.line, f.kind) for f in findings] == [(2, VACUOUS)]
+    assert findings[0].details == {
+        "variant": "uncalled_target",
+        "test": "test_a",
+        "target": f"value.{attr}",
+    }
+    assert _new(f"def test_a(value) -> None:\n    assert value.{attr}('x')\n", prelude="") == []
+
+
+@pytest.mark.parametrize(
+    ("setup", "local", "target"),
+    [
+        ("import os", "", "os.path.isfile"),
+        ("from pathlib import Path", "", "Path('/app/out').exists"),
+        ("def check(): ...", "", "check"),
+        ("async def check(): ...", "", "check"),
+        ("", "def check(): ...", "check"),
+        ("from os.path import exists", "", "exists"),
+        ("from os.path import isfile", "", "isfile"),
+        ("from os.path import isdir", "", "isdir"),
+        ("from os.path import islink", "", "islink"),
+        ("from os.path import lexists as there", "", "there"),
+        ("", "from os.path import exists", "exists"),
+        ("", "", "callable"),
+        ("", "", "any"),
+        ("", "", "all"),
+        ("", "", "bool"),
+        ("", "", "len"),
+        ("", "", "isinstance"),
+        # A binding in an unrelated function does not shadow the name here.
+        ("def other(len):\n    any = 1", "", "len"),
+    ],
+)
+def test_uncalled_function_assert_fires(setup: str, local: str, target: str) -> None:
+    body = f"{setup}\ndef test_a() -> None:\n    {local or 'pass'}\n    assert {target}, 'msg'\n"
+    findings = _new(body, prelude="")
+    assert [(f.line, f.kind) for f in findings] == [(body.count("\n"), VACUOUS)]
+    assert findings[0].details == {
+        "variant": "uncalled_target",
+        "test": "test_a",
+        "target": target,
+    }
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def test_a(exists):\n    assert exists",
+        "def test_a(*, len):\n    assert len",
+        "def test_a():\n    any = compute()\n    assert any",
+        "def test_a():\n    for all in rows:\n        assert all",
+        "def test_a():\n    with make() as bool:\n        assert bool",
+        "def test_a():\n    if (len := compute()):\n        assert len",
+        "from os.path import exists\ndef test_a():\n    exists = compute()\n    assert exists",
+        "from os.path import exists\ndef test_a(exists):\n    assert exists",
+        "def check(): ...\ndef test_a(check):\n    assert check",
+        "def check(): ...\ncheck = check()\ndef test_a():\n    assert check",
+        "len = compute()\ndef test_a():\n    assert len",
+        "from settings import exists\ndef test_a():\n    assert exists",
+        "from .settings import exists\ndef test_a():\n    assert exists",
+        "class TestA:\n    def ready(self): ...\n    def test_a(self):\n        assert ready",
+        "def check(): ...\ndef test_a():\n    assert check()",
+        "from os.path import exists\ndef test_a():\n    assert exists('/app/out')",
+        "def test_a():\n    assert len(rows)",
+        "def test_a(result):\n    assert result.ok",
+        "def test_a(path):\n    assert not path.exists",
+        "def test_a(ok):\n    assert ok",
+        "def helper(path):\n    assert True\n    assert path.exists",
+    ],
+)
+def test_uncalled_function_assert_respects_shadowing_and_calls(body: str) -> None:
+    assert _new(body, prelude="") == []
+
+
+def _artifact_paths(
+    body: str, *, agent_roots: Sequence[str] = ("/app", "/workspace"), cwd: bool = False
+) -> list[str]:
+    findings = audit_grader_source(
+        "import os\nfrom pathlib import Path\n" + body,
+        agent_roots=agent_roots,
+        verifier_cwd_is_agent_root=cwd,
+    )
+    found = [f for f in findings if f.kind == "UNGUARDED_ARTIFACT_SYMLINK"]
+    assert all(repr(f.details["artifact_path"]) in f.message for f in found)
+    return [f.details["artifact_path"] for f in found]
+
+
+def test_artifact_symlink_uses_custom_agent_roots() -> None:
+    body = 'open("/custom_sub/out.json")\nopen("/app/out.json")\nopen("/custom_subway/x")\n'
+    assert _artifact_paths(body, agent_roots=("/custom_sub",)) == ["/custom_sub/out.json"]
+    assert _artifact_paths(body) == ["/app/out.json"]
+    assert _artifact_paths(body, agent_roots=()) == []
+
+
+@pytest.mark.parametrize(
+    ("expr", "path"),
+    [
+        ('(Path("/app/output") / "summary.json").read_text()', "/app/output/summary.json"),
+        ('Path("/app/output//./model.pkl").read_bytes()', "/app/output/model.pkl"),
+        ('(Path("/app") / "x").open()', "/app/x"),
+        ('open(os.path.join("/workspace", "x"))', "/workspace/x"),
+        ('(Path("/app/out") / name).read_text()', "/app/out"),
+        ('open(f"/app/out/run_{name}.json")', "/app/out"),
+        ("(ROOT / 'x').read_text()", "/app/root/x"),
+    ],
+)
+def test_artifact_symlink_reports_normalized_path(expr: str, path: str) -> None:
+    assert _artifact_paths(f'ROOT = Path("/app/root")\n{expr}') == [path]
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "Path(name).read_text()",
+        "(Path(name) / 'x').read_text()",
+        "open(name)",
+        'open("/data/x")',
+        'open("../data/x")',
+        'open("/app/../data/x")',
+        '(Path("/app/out") / "/tests/ref").read_text()',
+        '(Path(__file__).parent / "ref.json").read_text()',
+    ],
+)
+@pytest.mark.parametrize("cwd", [False, True])
+def test_artifact_symlink_is_silent_on_trusted_and_unknown_paths(expr: str, cwd: bool) -> None:
+    assert _artifact_paths(expr, cwd=cwd) == []
+
+
+@pytest.mark.parametrize(
+    ("expr", "path"),
+    [
+        ('open("out/x.json")', "out/x.json"),
+        ('Path("./x.json").read_text()', "x.json"),
+        ('(Path.cwd() / "x.json").read_text()', "x.json"),
+        ('(Path("out") / name).read_text()', "out"),
+    ],
+)
+def test_artifact_symlink_relative_paths_depend_on_cwd(expr: str, path: str) -> None:
+    assert _artifact_paths(expr) == []
+    assert _artifact_paths(expr, cwd=True) == [path]
+
+
+@pytest.mark.parametrize(
+    ("example", "line", "path"),
+    [
+        ("leaky_verifier", 17, "/app/output/summary.json"),
+        ("leaky_harbor_task", 11, "/app/output/model.pkl"),
+    ],
+)
+def test_artifact_symlink_on_example_fixtures(example: str, line: int, path: str) -> None:
+    report = audit_grader_path(Path(__file__).parents[1] / "examples" / example)
+    found = [f for f in report.findings if f.kind == "UNGUARDED_ARTIFACT_SYMLINK"]
+    assert [(f.line, f.details) for f in found] == [(line, {"artifact_path": path})]
+
+
+@pytest.mark.parametrize(
     "guard",
     [
         'not Path("/app/out").exists()',
@@ -382,7 +599,10 @@ def helper() -> None:
     ],
 )
 def test_conditional_skip_fires_on_missing_agent_artifact(guard: str) -> None:
-    body = f"def test_a() -> None:\n    if {guard}:\n        pytest.skip('no')\n    assert 1\n"
+    body = (
+        f"def test_a() -> None:\n    if {guard}:\n        pytest.skip('no')\n"
+        "    assert 1 + 1 == 2\n"
+    )
     findings = _new(body)
     assert [f.kind for f in findings] == [VACUOUS]
     assert findings[0].details["variant"] == "conditional_skip"
@@ -397,13 +617,13 @@ OUT = Path("/app/out")
 
 def test_a() -> None:
     if WINDOWS:
-        assert 1
+        assert 1 + 1 == 2
     elif not OUT.exists():
         pt.skip("no")
 
 def test_b() -> None:
     if OUT.exists():
-        assert 1
+        assert 1 + 1 == 2
     else:
         skip("no")
 """
@@ -426,10 +646,11 @@ def test_existence_assert_in_another_test_silences_skip(other: str, fires: bool)
     body = (
         'OUT = Path("/app/out")\n'
         "def test_a() -> None:\n"
-        "    if not OUT.exists():\n        pytest.skip('no')\n    assert 1\n"
+        "    if not OUT.exists():\n        pytest.skip('no')\n    assert 1 + 1 == 2\n"
         f"def test_b() -> None:\n    {other}\n"
     )
-    assert _kinds(body) == ([VACUOUS] if fires else [])
+    skips = [f for f in _new(body) if f.details["variant"] == "conditional_skip"]
+    assert [f.details["test"] for f in skips] == (["test_a"] if fires else [])
 
 
 @pytest.mark.parametrize(
@@ -459,7 +680,7 @@ def test_unrelated_skips_are_silent(body: str) -> None:
         "return got and ok",
         "if got:\n        return got > 1",
         "return subprocess.check_output(['w'], timeout=3) == b'ok'",
-        "def inner():\n        assert 1\n    return True",
+        "def inner():\n        assert got == 3\n    return True",
     ],
 )
 def test_returned_verdict_fires_at_def_line(stmt: str) -> None:
@@ -682,3 +903,25 @@ def test_pytest_parametrized(x):
 """
     findings = [f for f in audit_grader_source(src) if f.kind == "VACUOUS_ASSERTION_OR_SKIP"]
     assert [(f.line, f.details.get("test")) for f in findings] == [(13, "test_pytest_parametrized")]
+
+
+def test_unguarded_artifact_read_keeps_path_classes_from_other_modules() -> None:
+    source = (
+        "from anyio import Path\n\n"
+        "def test_a():\n"
+        '    assert Path("/app/out") / "a.txt" != ""\n'
+        '    assert (Path("/app/out") / "a.txt").read_text() == "x"\n'
+        '    assert Path("/srv/out/a.txt").read_text() == "x"\n'
+    )
+    found = [
+        (f.line, f.details["artifact_path"])
+        for f in audit_grader_source(source, filename="t.py")
+        if f.kind == "UNGUARDED_ARTIFACT_SYMLINK"
+    ]
+    assert found == [(5, "/app/out/a.txt")]
+    custom = [
+        (f.line, f.details["artifact_path"])
+        for f in audit_grader_source(source, filename="t.py", agent_roots=("/srv",))
+        if f.kind == "UNGUARDED_ARTIFACT_SYMLINK"
+    ]
+    assert custom == [(6, "/srv/out/a.txt")]

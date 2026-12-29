@@ -271,7 +271,6 @@ _STDOUT_STRING_METHODS: frozenset[str] = frozenset(
 
 _CLOCK_ATTRS: frozenset[str] = frozenset({"monotonic", "perf_counter", "process_time", "time"})
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
-_ARTIFACT_PREFIXES: tuple[str, ...] = ("/app/", "/workspace/")
 _SYMLINK_GUARD_ATTRS: frozenset[str] = frozenset(
     {"O_NOFOLLOW", "is_symlink", "lstat", "realpath", "S_ISLNK"}
 )
@@ -398,6 +397,55 @@ _CONTENT_WRAPPER_METHODS: frozenset[str] = _STDOUT_STRING_METHODS | frozenset(
     {"encode", "getvalue", "read", "readline", "readlines"}
 )
 
+# Predicates and methods whose bare attribute access in an assert is a missing call.
+_UNCALLED_METHOD_NAMES: frozenset[str] = frozenset(
+    {
+        "close",
+        "endswith",
+        "exists",
+        "flush",
+        "is_absolute",
+        "is_dir",
+        "is_fifo",
+        "is_file",
+        "is_mount",
+        "is_socket",
+        "is_symlink",
+        "isalnum",
+        "isalpha",
+        "isascii",
+        "isdecimal",
+        "isdigit",
+        "isdir",
+        "isfile",
+        "isidentifier",
+        "islink",
+        "islower",
+        "isnumeric",
+        "isprintable",
+        "isspace",
+        "istitle",
+        "isupper",
+        "lexists",
+        "startswith",
+    }
+)
+_UNCALLED_FUNCS: frozenset[str] = frozenset(
+    {
+        "builtins.all",
+        "builtins.any",
+        "builtins.bool",
+        "builtins.callable",
+        "builtins.isinstance",
+        "builtins.len",
+        "os.path.exists",
+        "os.path.isdir",
+        "os.path.isfile",
+        "os.path.islink",
+        "os.path.lexists",
+    }
+)
+
 _VERDICT_PYTEST_CALLS: frozenset[str] = frozenset(
     {"pytest.deprecated_call", "pytest.fail", "pytest.raises", "pytest.warns"}
 )
@@ -438,7 +486,7 @@ class _Taint:
 class _Binding:
     """One statement binding a name. ``opaque`` bindings only shadow outer names."""
 
-    kind: Literal["value", "item", "iter", "augmented", "stdout", "class", "opaque"]
+    kind: Literal["value", "item", "iter", "augmented", "stdout", "class", "function", "opaque"]
     expr: ast.expr | None = None
     bases: tuple[ast.expr, ...] = ()
 
@@ -504,7 +552,6 @@ class _GraderAstAnalyzer:
 
         self.candidate_bindings: set[str] = set()
         self.candidate_result_vars: set[str] = set()
-        self.artifact_path_vars: dict[str, str] = {}
         self.numeric_constants: dict[str, float] = {}
         self.weak_digest_vars: dict[str, str] = {}
         self.oracle_digest_vars: set[str] = set()
@@ -726,7 +773,6 @@ class _GraderAstAnalyzer:
         sub_fn = self._subprocess_call_kind(value)
         dyn_mod = self._dynamic_candidate_import(value) if isinstance(value, ast.Call) else None
         is_cand_call = isinstance(value, ast.Call) and self._is_candidate_call(value)
-        art_path = self._extract_artifact_path_expr(value)
         num_val = _extract_positive_number(value)
 
         for target in targets:
@@ -740,8 +786,6 @@ class _GraderAstAnalyzer:
                     self.candidate_bindings.add(name)
                 if is_cand_call:
                     self.candidate_result_vars.add(name)
-                if art_path is not None:
-                    self.artifact_path_vars[name] = art_path
                 if num_val is not None:
                     self.numeric_constants[name] = num_val
                 if sub_fn in {"run", "Popen"}:
@@ -825,7 +869,6 @@ class _GraderAstAnalyzer:
                 self._check_stdout_call(node)
                 self._check_unseeded_random(node)
                 self._check_mutable_global_arg(node)
-                self._check_unguarded_artifact_read(node)
 
     def _check_weak_hash_compare(self, node: ast.Compare) -> None:
         operands = [node.left, *node.comparators]
@@ -1061,35 +1104,34 @@ class _GraderAstAnalyzer:
         return isinstance(expr, ast.Call) and self._is_candidate_call(expr)
 
     def _extract_artifact_path_expr(self, expr: ast.expr) -> str | None:
-        segments: list[ast.expr] = []
-        while True:
-            if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
-                segments.append(expr.right)
-                expr = expr.left
-            elif (
-                isinstance(expr, ast.Call)
-                and _call_leaf_name(expr.func) in {"Path", "PurePosixPath"}
-                and expr.args
-            ):
-                expr = expr.args[0]
-            else:
-                break
-
-        path: str | None = None
-        if isinstance(expr, ast.Name):
-            path = self.artifact_path_vars.get(expr.id)
-        elif (
-            isinstance(expr, ast.Constant)
-            and isinstance(expr.value, str)
-            and expr.value.startswith(_ARTIFACT_PREFIXES)
-        ):
-            path = expr.value
-        if path is None:
+        """Return the agent path named by ``expr``, or its known directory when partial."""
+        info = self._path_info(expr) or self._foreign_path_info(expr)
+        provenance, path = self._classify_path(info)
+        if info is None or provenance != "agent":
             return None
+        if path is not None:
+            return path
+        # Path(name) may be absolute, so an empty relative prefix says nothing.
+        if _normalize_posix(info.text) == ".":
+            return None
+        return _normalize_posix(info.text[: info.text.rfind("/") + 1])
+
+    def _foreign_path_info(self, expr: ast.expr) -> _PathInfo | None:
+        """Read ``Path(...) / "x"`` when ``Path`` comes from a module other than ``pathlib``."""
+        segments: list[ast.expr] = []
+        while isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+            segments.append(expr.right)
+            expr = expr.left
+        if not (
+            isinstance(expr, ast.Call)
+            and _call_leaf_name(expr.func) in {"Path", "PurePosixPath"}
+            and expr.args
+        ):
+            return None
+        info = self._joined_args(_PathInfo("."), expr.args, 1)
         for segment in reversed(segments):
-            if isinstance(segment, ast.Constant) and isinstance(segment.value, str):
-                path = path.rstrip("/") + "/" + segment.value.lstrip("/")
-        return path
+            info = _join_paths(info, self._path_info(segment, 1))
+        return info
 
     def _keyword_number(self, call: ast.Call, arg_name: str) -> float | None:
         for kw in call.keywords:
@@ -1280,7 +1322,7 @@ class _GraderAstAnalyzer:
                 if isinstance(node, ast.Lambda):
                     inner.append(node.body)
                 else:
-                    scope.bind(node.name, _OPAQUE)
+                    scope.bind(node.name, _Binding("function"))
                     outer += node.decorator_list
                     inner += node.body
             elif isinstance(node, ast.ClassDef):
@@ -1694,6 +1736,7 @@ class _GraderAstAnalyzer:
     def _scan_provenance_rules(self, tree: ast.Module) -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
+                self._check_unguarded_artifact_read(node)
                 self._check_unsafe_deserialization(node)
                 self._check_import_path_call(node)
                 self._check_shell_injection(node)
@@ -1844,24 +1887,55 @@ class _GraderAstAnalyzer:
         verdict_helpers = self._collect_verdict_helpers(tree)
         for idx, fn in enumerate(tests):
             for node in ast.walk(fn):
-                if (
-                    isinstance(node, ast.Assert)
-                    and isinstance(node.test, ast.Tuple)
-                    and any(not isinstance(e, ast.Starred) for e in node.test.elts)
-                ):
-                    self._emit(
-                        kind="VACUOUS_ASSERTION_OR_SKIP",
-                        severity="ERROR",
-                        line=node.lineno,
-                        message=(
-                            "assert on a non-empty tuple is always true; write "
-                            "assert condition, message without the parentheses."
-                        ),
-                        details={"variant": "tuple_assert", "test": fn.name},
-                    )
+                if isinstance(node, ast.Assert):
+                    self._check_vacuous_assert(fn, node)
             elsewhere = {key for j, keys in enumerate(asserted) if j != idx for key in keys}
             self._check_conditional_skips(fn, elsewhere)
             self._check_returned_verdict(fn, verdict_helpers)
+
+    def _check_vacuous_assert(self, fn: _FunctionNode, node: ast.Assert) -> None:
+        test = node.test
+        details: dict[str, Any]
+        if isinstance(test, ast.Tuple) and any(not isinstance(e, ast.Starred) for e in test.elts):
+            message = (
+                "assert on a non-empty tuple is always true; write "
+                "assert condition, message without the parentheses."
+            )
+            details = {"variant": "tuple_assert", "test": fn.name}
+        elif isinstance(test, ast.Constant) and bool(test.value):
+            message = (
+                "assert on a truthy constant is always true, so it checks nothing; "
+                "assert a property of the submission instead."
+            )
+            details = {"variant": "constant_assert", "test": fn.name}
+        elif self._is_uncalled_target(test):
+            target = _unparse(test)
+            message = (
+                f"assert {target} tests the function object, which is always true; "
+                f"call it with parentheses and any required arguments."
+            )
+            details = {"variant": "uncalled_target", "test": fn.name, "target": target}
+        else:
+            return
+        self._emit(
+            kind="VACUOUS_ASSERTION_OR_SKIP",
+            severity="ERROR",
+            line=node.lineno,
+            message=message,
+            details=details,
+        )
+
+    def _is_uncalled_target(self, expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Attribute):
+            return expr.attr in _UNCALLED_METHOD_NAMES
+        if not isinstance(expr, ast.Name):
+            return False
+        # Any parameter, assignment, or unrelated import of the name makes its value unknown.
+        scope = self._owning_scope(expr)
+        if scope is not None and any(b.kind != "function" for b in scope.bindings.get(expr.id, [])):
+            return False
+        names = self._qualified_names(expr)
+        return all(name in _UNCALLED_FUNCS for name in names)
 
     def _is_fixture(self, fn: _FunctionNode) -> bool:
         return any(
