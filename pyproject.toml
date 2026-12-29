@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rlvr-qa-harness"
-version = "0.1.0"
+version = "0.2.0"
 description = "Adversarial quality-assurance toolkit for RLVR environments and rubric-graded benchmarks."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -29,6 +29,12 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11"]
+
+[project.urls]
+Homepage = "https://github.com/melih3774/rlvr-qa-harness"
+Repository = "https://github.com/melih3774/rlvr-qa-harness"
+Issues = "https://github.com/melih3774/rlvr-qa-harness/issues"
+Changelog = "https://github.com/melih3774/rlvr-qa-harness/blob/main/CHANGELOG.md"
 
 [project.scripts]
 rlvr-qa = "rlvr_qa_harness.cli:main"
