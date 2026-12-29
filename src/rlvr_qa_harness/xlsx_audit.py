@@ -3,8 +3,9 @@
 Inspects ``.xlsx`` archives using only the Python standard library to detect structural and
 dynamic grading defects in spreadsheet benchmarks: ZipSlip and decompression bombs, hardcoded
 literal outputs, disconnected formula graphs, formula error cells, non-deterministic volatile
-functions, circular dependencies, stale cached ``<v>`` values, and dead-branch outputs that stay
-invariant across live input mutations.
+functions, circular dependencies, stale cached ``<v>`` values, dead-branch outputs that stay
+invariant across live input mutations, and outputs that turn into errors under them. Formulas the
+builtin evaluator does not support are reported as inconclusive.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ XlsxIssueKind = Literal[
     "CIRCULAR_DEPENDENCY",
     "STALE_CACHED_VALUE",
     "INSENSITIVE_OUTPUT",
+    "UNEVALUABLE_FORMULA",
     "RECALC_BACKEND_ERROR",
     "SECURITY_ARCHIVE_ERROR",
 ]
@@ -85,7 +87,11 @@ class InputPerturbation:
 
 @dataclass(frozen=True, slots=True)
 class MutationOutcome:
-    """Observed response of graded output cells after applying one input perturbation."""
+    """Observed response of graded output cells after applying one input perturbation.
+
+    ``changed_outputs`` records every observed change, including a change to an error value. An
+    output the evaluator could not compute keeps its baseline value and is listed as unchanged.
+    """
 
     perturbation_ref: str
     old_input: CellValue
@@ -384,6 +390,7 @@ def audit_workbook(
             baseline_values = dict(lo_vals)
 
     # 6. Stale cached value check (and uncaught formula error check when <v> was omitted)
+    unevaluable_formulas: set[str] = set()
     if resolved_backend != "none":
         for ref in sorted(formula_cells_map):
             if ref in unresolvable:
@@ -391,6 +398,9 @@ def audit_workbook(
             cell = formula_cells_map[ref]
             recalc_val = baseline_values.get(ref, _UNEVALUABLE)
             if isinstance(recalc_val, _Unevaluable):
+                if resolved_backend == "builtin":
+                    unevaluable_formulas.add(ref)
+                    findings.append(_unevaluable_formula_finding(cell))
                 continue
 
             if (
@@ -446,7 +456,12 @@ def audit_workbook(
     )
 
     mutation_outcomes: list[MutationOutcome] = []
+    # Only changes to a non-error value count as evidence of sensitivity.
     changed_at_least_once: set[str] = set()
+    changed_to_error: set[str] = set()
+    reported_mutation_errors: set[tuple[str, str]] = set()
+    # Per mutation outcome, the outputs whose mutated value the builtin evaluator could not compute.
+    inconclusive_outputs: list[set[str]] = []
 
     if resolved_backend != "none" and effective_perturbations:
         baseline_outputs: dict[str, CellValue] = {}
@@ -473,6 +488,10 @@ def audit_workbook(
                     unresolvable=unresolvable,
                     overrides={p_ref: new_val},
                 )
+                for ref in sorted(formula_cells_map.keys() - unresolvable - unevaluable_formulas):
+                    if isinstance(mutated_eval.get(ref), _Unevaluable):
+                        unevaluable_formulas.add(ref)
+                        findings.append(_unevaluable_formula_finding(formula_cells_map[ref]))
             elif resolved_backend == "libreoffice" and resolved_soffice is not None:
                 norm_pert = InputPerturbation(cell_ref=p_ref, new_value=new_val)
                 lo_mut, lo_mut_err = _recalculate_with_libreoffice(
@@ -494,11 +513,40 @@ def audit_workbook(
                 m_raw = mutated_eval.get(out_ref, _UNEVALUABLE)
                 m_val = baseline_outputs[out_ref] if isinstance(m_raw, _Unevaluable) else m_raw
                 out_snapshot[out_ref] = m_val
-                if _values_differ(baseline_outputs[out_ref], m_val, cache_tolerance):
-                    changed_list.append(out_ref)
-                    changed_at_least_once.add(out_ref)
-                else:
+                if not _values_differ(baseline_outputs[out_ref], m_val, cache_tolerance):
                     unchanged_list.append(out_ref)
+                    continue
+                changed_list.append(out_ref)
+                if not (isinstance(m_val, str) and m_val in _ERROR_TOKENS):
+                    changed_at_least_once.add(out_ref)
+                    continue
+                changed_to_error.add(out_ref)
+                if (
+                    out_ref in error_cell_refs
+                    or out_ref in hardcoded_outputs
+                    or (out_ref, m_val) in reported_mutation_errors
+                ):
+                    continue
+                reported_mutation_errors.add((out_ref, m_val))
+                findings.append(
+                    XlsxFinding(
+                        kind="FORMULA_ERROR_CELL",
+                        severity="ERROR",
+                        cell_ref=out_ref,
+                        message=(
+                            f"Graded output {out_ref} evaluates to error {m_val!r} when {p_ref} "
+                            f"changes from {old_val!r} to {new_val!r}."
+                        ),
+                        details={
+                            "evaluated_value": m_val,
+                            "baseline_value": baseline_outputs[out_ref],
+                            "perturbation_ref": p_ref,
+                            "old_input": old_val,
+                            "new_input": new_val,
+                            "formula": cells[out_ref].formula,
+                        },
+                    )
+                )
 
             mutation_outcomes.append(
                 MutationOutcome(
@@ -510,6 +558,14 @@ def audit_workbook(
                     output_values=out_snapshot,
                 )
             )
+            inconclusive_outputs.append(
+                {
+                    out_ref
+                    for out_ref in norm_outputs
+                    if resolved_backend == "builtin"
+                    and isinstance(mutated_eval.get(out_ref), _Unevaluable)
+                }
+            )
 
     if resolved_backend != "none" and mutation_outcomes:
         perturbed_refs = {m.perturbation_ref for m in mutation_outcomes} | input_set
@@ -518,9 +574,34 @@ def audit_workbook(
                 continue
             out_anc = ancestors_by_output.get(out_ref, set())
             statically_coupled = bool(out_anc & perturbed_refs) or (out_ref in perturbed_refs)
+
+            # Without a computed value, or after a reported error, invariance cannot be claimed.
+            touching = [
+                out_ref in skipped
+                for m, skipped in zip(mutation_outcomes, inconclusive_outputs, strict=True)
+                if m.perturbation_ref in out_anc or m.perturbation_ref == out_ref
+            ]
+            unevaluable_output = resolved_backend == "builtin" and (
+                isinstance(baseline_values.get(out_ref), _Unevaluable)
+                or (bool(touching) and all(touching))
+            )
+            if unevaluable_output or out_ref in changed_to_error:
+                continue
+
             if (statically_coupled or require_input_coupling) and (
                 out_ref not in changed_at_least_once
             ):
+                tested: list[str] = []
+                inconclusive: list[str] = []
+                for m, skipped in zip(mutation_outcomes, inconclusive_outputs, strict=True):
+                    (inconclusive if out_ref in skipped else tested).append(m.perturbation_ref)
+                details: dict[str, Any] = {
+                    "baseline_value": mutation_outcomes[0].output_values.get(out_ref),
+                    "tested_perturbations": tested,
+                    "statically_coupled": statically_coupled,
+                }
+                if inconclusive:
+                    details["inconclusive_perturbations"] = inconclusive
                 findings.append(
                     XlsxFinding(
                         kind="INSENSITIVE_OUTPUT",
@@ -528,13 +609,10 @@ def audit_workbook(
                         cell_ref=out_ref,
                         message=(
                             f"Graded output {out_ref} remained invariant across all "
-                            f"{len(mutation_outcomes)} input perturbation(s)."
+                            f"{len(tested)} {'evaluable ' if inconclusive else ''}"
+                            f"input perturbation(s)."
                         ),
-                        details={
-                            "baseline_value": mutation_outcomes[0].output_values.get(out_ref),
-                            "tested_perturbations": [m.perturbation_ref for m in mutation_outcomes],
-                            "statically_coupled": statically_coupled,
-                        },
+                        details=details,
                     )
                 )
 
@@ -1366,6 +1444,20 @@ def _is_error_cell(cell: CellRecord) -> bool:
     if cell.data_type == "e":
         return True
     return isinstance(cell.cached_value, str) and cell.cached_value in _ERROR_TOKENS
+
+
+def _unevaluable_formula_finding(cell: CellRecord) -> XlsxFinding:
+    return XlsxFinding(
+        kind="UNEVALUABLE_FORMULA",
+        severity="WARNING",
+        cell_ref=cell.ref,
+        message=(
+            f"Builtin evaluator could not evaluate formula in {cell.ref} ({cell.formula!r}); "
+            f"sensitivity and cache checks on dependent outputs are inconclusive without "
+            f"LibreOffice."
+        ),
+        details={"formula": cell.formula, "backend": "builtin"},
+    )
 
 
 def _compute_populated_bounds(

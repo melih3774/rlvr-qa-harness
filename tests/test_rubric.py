@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import itertools
 import json
 import math
+import pickle
+import re
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
+from fractions import Fraction
 
 import pytest
 
@@ -284,11 +289,11 @@ def test_numeric_fields_accept_decimal_and_reject_bool() -> None:
 
 def test_audit_accepts_decimal_and_int_values_from_direct_constructors() -> None:
     criteria = [
-        CriterionSpec("a", Decimal("0.1")),  # type: ignore[arg-type]
-        CriterionSpec("b", Decimal("0.2")),  # type: ignore[arg-type]
+        CriterionSpec("a", Decimal("0.1")),
+        CriterionSpec("b", Decimal("0.2")),
         CriterionSpec("c", 1),
     ]
-    slip = SlipCase("s", max_expected_point_loss=Decimal("0.2"))  # type: ignore[arg-type]
+    slip = SlipCase("s", max_expected_point_loss=Decimal("0.2"))
     report = _audit(criteria, {"s": ["a", "b"]}, slips=[slip])
     assert report.total_weight == 1.3
     assert _of_kind(report, "CASCADE_DOUBLE_CHARGE")[0].details["max_expected_point_loss"] == 0.2
@@ -297,7 +302,7 @@ def test_audit_accepts_decimal_and_int_values_from_direct_constructors() -> None
 @pytest.mark.parametrize("weight", ["NaN", "sNaN", "Infinity", "1e999999999", "1e-999999999"])
 def test_unrepresentable_decimal_weight_is_invalid(weight: str) -> None:
     criteria = [
-        CriterionSpec("bad", Decimal(weight)),  # type: ignore[arg-type]
+        CriterionSpec("bad", Decimal(weight)),
         CriterionSpec("ok", 1.0),
     ]
     report = _audit(criteria, {"s": ["ok"]})
@@ -362,7 +367,6 @@ def test_min_expected_point_loss_round_trip_and_positional_compatibility() -> No
         ({"a": ("b",), "b": ("a",)}, [["a", "b"]]),
         ({"a": ("b",), "b": ("c",), "c": ("a",)}, [["a", "b", "c"]]),
         ({"a": ("b",), "b": ("c",), "c": ("b",)}, [["b", "c"]]),
-        ({"a": ("b", "b"), "b": ("a", "a")}, [["a", "b"]]),
         ({"a": ("b", "c"), "b": ("a",), "c": ("a",)}, [["a", "b"], ["a", "c"]]),
         ({"a": ("b", "c"), "b": ("d",), "c": ("d",), "d": ()}, []),
     ],
@@ -381,7 +385,7 @@ def test_long_dependency_chain_does_not_recurse() -> None:
         CriterionSpec(f"c{i}", 1.0, depends_on=(f"c{i + 1}",) if i + 1 < size else ())
         for i in range(size)
     ]
-    assert _audit(chain, {}).findings == ()
+    assert [f.kind for f in _audit(chain, {}).findings] == ["EMPTY_SLIP_MATRIX"]
     chain[-1] = CriterionSpec(f"c{size - 1}", 1.0, depends_on=("c0",))
     assert len(_of_kind(_audit(chain, {}), "DEPENDENCY_CYCLE")[0].details["cycle"]) == size
 
@@ -488,8 +492,7 @@ def test_per_slip_loss_bound_validity(
 ) -> None:
     criteria = [CriterionSpec("a", 4.0), CriterionSpec("b", 6.0)]
     slip = SlipCase("s", min_expected_point_loss=low, max_expected_point_loss=high)
-    # Bounds are checked even when the slip has no verdict row.
-    found = _of_kind(_audit(criteria, {}, slips=[slip]), "CONTRADICTORY_LOSS_BOUNDS")
+    found = _of_kind(_audit(criteria, {"s": ["a"]}, slips=[slip]), "CONTRADICTORY_LOSS_BOUNDS")
     assert [f.subject for f in found] == ([] if reason is None else ["s"])
     assert all(reason is not None and reason in f.message for f in found)
 
@@ -497,7 +500,8 @@ def test_per_slip_loss_bound_validity(
 def test_total_weight_bound_is_skipped_when_a_weight_is_invalid() -> None:
     criteria = [CriterionSpec("a", 4.0), CriterionSpec("b", 0.0)]
     slip = SlipCase("s", min_expected_point_loss=5.0)
-    assert not _of_kind(_audit(criteria, {}, slips=[slip]), "CONTRADICTORY_LOSS_BOUNDS")
+    report = _audit(criteria, {"s": ["a"]}, slips=[slip])
+    assert not _of_kind(report, "CONTRADICTORY_LOSS_BOUNDS")
 
 
 def test_pairwise_loss_bounds() -> None:
@@ -514,11 +518,10 @@ def test_pairwise_loss_bounds() -> None:
     equal = _audit(criteria, {"wide": ["a"], "narrow": ["a"]}, slips=slips)
     assert len(_of_kind(equal, "CONTRADICTORY_LOSS_BOUNDS")) == 1
 
-    # The reverse inclusion, disjoint failures, and a missing row are all satisfiable.
+    # The reverse inclusion and disjoint failures are both satisfiable.
     for failures in (
         {"wide": ["a"], "narrow": ["a", "b"]},
         {"wide": ["b"], "narrow": ["a"]},
-        {"narrow": ["a"]},
     ):
         assert not _of_kind(_audit(criteria, failures, slips=slips), "CONTRADICTORY_LOSS_BOUNDS")
 
@@ -629,3 +632,179 @@ def test_ignoring_umbrella_does_not_restore_implied_findings() -> None:
     criteria = [CriterionSpec(cid, 1.0) for cid in ("x", "y", "total")]
     failures = {"1": ["x", "total"], "2": ["y", "total"]}
     assert _audit(criteria, failures, ignore_rules=["UMBRELLA_OVERLAP"]).findings == ()
+
+
+@pytest.mark.parametrize("key", ["criteria", "slips"])
+@pytest.mark.parametrize(
+    ("item", "type_name"), [(None, "NoneType"), ("c1", "str"), (3, "int"), ([], "list")]
+)
+def test_matrix_spec_rejects_non_object_items(key: str, item: object, type_name: str) -> None:
+    valid = {"criteria": {"id": "c", "weight": 1}, "slips": {"id": "s"}}
+    spec: dict[str, object] = {
+        "criteria": [valid["criteria"]],
+        "golden": {"c": True},
+        "slips": [valid["slips"]],
+        "slip_verdicts": {"s": {"c": False}},
+    }
+    load_rubric_matrix_spec(spec)
+    spec[key] = [valid[key], item]
+    message = f"matrix spec '{key}[1]' must be an object, got {type_name}"
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        load_rubric_matrix_spec(spec)
+
+
+def test_duplicate_criterion_references_are_rejected() -> None:
+    with pytest.raises(ValueError, match="depends_on contains duplicate criterion ID 'c1'"):
+        CriterionSpec("c2", 1.0, depends_on=("c1", "c1"))
+    with pytest.raises(ValueError, match="depends_on contains duplicate"):
+        CriterionSpec.from_dict({"id": "c2", "weight": 1, "depends_on": ["c1", "c3", "c1"]})
+    with pytest.raises(ValueError, match="root_criteria contains duplicate criterion ID 'c1'"):
+        SlipCase("s", root_criteria=("c1", "c1"))
+    with pytest.raises(ValueError, match="root_criteria contains duplicate"):
+        SlipCase.from_dict({"id": "s", "root_criteria": ["c1", "c1"]})
+
+
+def test_slip_metadata_without_verdicts_is_rejected() -> None:
+    criteria = [CriterionSpec("a", 1.0)]
+    message = "SlipCase 'typo' is missing from slip_verdicts"
+    for failures in ({}, {"real": ["a"]}):
+        with pytest.raises(ValueError, match=message):
+            _audit(criteria, failures, slips=[SlipCase("typo")])
+    with pytest.raises(ValueError, match=message):
+        _audit(criteria, {"real": ["a"]}, slips=[SlipCase("typo")], golden_failed=["a"])
+    with pytest.raises(ValueError, match=message):
+        evaluate_callable_rubric(
+            criteria, {"a": lambda n: n > 0}, 1, {"real": 0}, slips=[SlipCase("typo")]
+        )
+
+
+def test_empty_slip_matrix_warns_without_failing() -> None:
+    criteria = [CriterionSpec("a", 1.0)]
+    report = _audit(criteria, {})
+    (finding,) = report.findings
+    assert (finding.kind, finding.severity) == ("EMPTY_SLIP_MATRIX", "WARNING")
+    assert (finding.subject, finding.details) == ("slip_verdicts", {})
+    assert finding.message == (
+        "No slip verdicts were supplied; fault sensitivity and criterion independence "
+        "were not exercised."
+    )
+    assert report.passed
+
+    assert _audit(criteria, {}, ignore_rules=["empty_slip_matrix"]).findings == ()
+    assert not _of_kind(_audit(criteria, {"s": ["a"]}), "EMPTY_SLIP_MATRIX")
+    broken = _audit(criteria, {}, golden_failed=["a"])
+    assert [f.kind for f in broken.findings] == ["GOLDEN_FAIL"]
+
+
+JUST_ABOVE = "0.10000000000000000001"
+
+
+def _single_slip_kinds(weight: str, **bounds: str) -> list[str]:
+    """Audit one failing criterion plus one unit-weight control, loaded from JSON text."""
+    fields = "".join(f', "{name}": {value}' for name, value in bounds.items())
+    raw = loads_rubric_json(
+        f'''{{
+            "criteria": [{{"id": "a", "weight": {weight}}}, {{"id": "b", "weight": 1}}],
+            "golden": {{"a": true, "b": true}},
+            "slips": [{{"id": "s"{fields}}}],
+            "slip_verdicts": {{"s": {{"a": false, "b": true}}, "t": {{"a": true, "b": false}}}}
+        }}'''
+    )
+    criteria, golden, verdicts, slips, _ = load_rubric_matrix_spec(raw)
+    return [f.kind for f in audit_fault_matrix(criteria, golden, verdicts, slips=slips).findings]
+
+
+def test_json_bounds_beyond_float_precision() -> None:
+    assert float(JUST_ABOVE) == 0.1
+    assert _single_slip_kinds(JUST_ABOVE, max_expected_point_loss="0.1") == [
+        "CASCADE_DOUBLE_CHARGE"
+    ]
+    assert _single_slip_kinds("0.1", min_expected_point_loss=JUST_ABOVE) == ["UNDERPENALIZED_SLIP"]
+    assert _single_slip_kinds(
+        "0.1", min_expected_point_loss=JUST_ABOVE, max_expected_point_loss="0.1"
+    ) == ["CONTRADICTORY_LOSS_BOUNDS", "UNDERPENALIZED_SLIP"]
+    for weight in ("0.1", JUST_ABOVE):
+        assert (
+            _single_slip_kinds(
+                weight, min_expected_point_loss=weight, max_expected_point_loss=weight
+            )
+            == []
+        )
+
+
+def test_pairwise_bounds_beyond_float_precision() -> None:
+    criteria = [CriterionSpec("a", 1.0)]
+    failures = {"low": ["a"], "high": ["a"]}
+    high = SlipCase("high", max_expected_point_loss=Decimal("0.1"))
+    above = SlipCase("low", min_expected_point_loss=Decimal(JUST_ABOVE))
+    equal = SlipCase("low", min_expected_point_loss=Decimal("0.1"))
+    found = _of_kind(_audit(criteria, failures, slips=[above, high]), "CONTRADICTORY_LOSS_BOUNDS")
+    assert [f.subject for f in found] == ["low,high"]
+    report = _audit(criteria, failures, slips=[equal, high])
+    assert not _of_kind(report, "CONTRADICTORY_LOSS_BOUNDS")
+
+
+def test_fraction_weights_and_thresholds_are_exact() -> None:
+    third = Fraction(1, 3)
+    assert Fraction(str(float(third))) != third
+    criteria = [CriterionSpec(cid, third) for cid in "abc"]
+    golden = dict.fromkeys("abc", True)
+    noop = {"a": True, "b": False, "c": False}
+    verdicts = {"s": dict.fromkeys("abc", False)}
+    rooted = [SlipCase("s", root_criteria=("a",))]
+    bounded = [dataclasses.replace(rooted[0], min_expected_point_loss=1, max_expected_point_loss=1)]
+
+    def kinds(
+        slips: Sequence[SlipCase], ratio: Decimal | Fraction, multiplier: Decimal | Fraction
+    ) -> set[str]:
+        report = audit_fault_matrix(
+            criteria,
+            golden,
+            verdicts,
+            slips=slips,
+            noop_verdicts=noop,
+            max_noop_ratio=ratio,
+            max_cascade_multiplier=multiplier,
+        )
+        assert report.total_weight == 1.0
+        json.dumps(report.to_dict(), allow_nan=False)
+        return {f.kind for f in report.findings} - {"DUPLICATE_CRITERION"}
+
+    assert kinds(bounded, third, Fraction(3)) == set()
+    assert kinds(rooted, third, Fraction(3)) == set()
+    below = Fraction(1, 10**30)
+    assert kinds(rooted, third - below, Fraction(3)) == {"NOOP_INFLATION"}
+    assert kinds(rooted, third, Decimal("2." + "9" * 25)) == {"CASCADE_DOUBLE_CHARGE"}
+
+    called = evaluate_callable_rubric(
+        criteria,
+        {cid: (lambda cand, cid=cid: cid in cand) for cid in "abc"},
+        "abc",
+        {"s": ""},
+        noop_candidate="a",
+        max_noop_ratio=third - below,
+        max_cascade_multiplier=Decimal(3),
+    )
+    assert _of_kind(called, "NOOP_INFLATION")
+
+
+def test_exact_fields_stay_private_and_survive_copies() -> None:
+    exact = Decimal(JUST_ABOVE)
+    crit = CriterionSpec("a", exact, depends_on=())
+    slip = SlipCase("s", min_expected_point_loss=exact, max_expected_point_loss=Fraction(1, 3))
+    assert type(crit.weight) is float
+    assert type(slip.min_expected_point_loss) is float
+    assert type(slip.max_expected_point_loss) is float
+    assert "_exact" not in repr(crit) + repr(slip)
+    assert crit == CriterionSpec("a", 0.1)
+    assert hash(crit) == hash(CriterionSpec("a", 0.1))
+    json.dumps([crit.to_dict(), slip.to_dict()], allow_nan=False)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        crit.weight = 2.0  # type: ignore[misc]
+
+    for clone in (copy.deepcopy(crit), pickle.loads(pickle.dumps(crit))):
+        assert clone._exact_weight == Fraction(exact)
+    # replace() copies the public float, so the caller must pass an exact value again.
+    assert dataclasses.replace(crit, description="d")._exact_weight == Fraction(1, 10)
+    assert dataclasses.replace(crit, weight=exact)._exact_weight == Fraction(exact)
+    assert dataclasses.replace(slip, id="t").id == "t"

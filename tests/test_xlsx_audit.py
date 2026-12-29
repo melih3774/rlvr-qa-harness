@@ -7,8 +7,11 @@ from pathlib import Path
 
 import pytest
 
+from rlvr_qa_harness import xlsx_audit
 from rlvr_qa_harness.xlsx_audit import (
+    CellValue,
     InputPerturbation,
+    WorkbookAuditReport,
     XlsxSecurityError,
     audit_workbook,
     build_minimal_xlsx,
@@ -428,3 +431,172 @@ def test_deep_1500_cell_formula_chain_traverses_iteratively(tmp_path: Path) -> N
     assert report.findings == ()
     assert report.formula_cells == 1499
     assert report.mutation_outcomes[0].changed_outputs == ("Sheet1!A1500",)
+
+
+def _audit_output(
+    tmp_path: Path,
+    formula: str,
+    cached: CellValue,
+    *,
+    extra: dict[str, tuple[CellValue, str | None]] | None = None,
+    inputs: tuple[str, ...] = ("Sheet1!A1",),
+    values: tuple[CellValue, ...] = (),
+) -> WorkbookAuditReport:
+    """Audit graded output ``B1`` over inputs ``A1=10`` and ``A2=5`` with the builtin backend."""
+    wb_path = build_minimal_xlsx(
+        tmp_path / "output.xlsx",
+        {
+            "Sheet1": {
+                "A1": (10.0, None),
+                "A2": (5.0, None),
+                "B1": (cached, formula),
+                **(extra or {}),
+            }
+        },
+    )
+    return audit_workbook(
+        wb_path,
+        graded_outputs=("Sheet1!B1",),
+        mutable_inputs=inputs,
+        perturbations=tuple(InputPerturbation("Sheet1!A1", new_value=v) for v in values),
+        backend="builtin",
+    )
+
+
+def test_mutation_to_error_is_reported_and_not_counted_as_sensitivity(tmp_path: Path) -> None:
+    report = _audit_output(tmp_path, "IF(A1=10, 20, 1/0)", 20.0)
+    (finding,) = report.findings
+    assert (finding.kind, finding.severity) == ("FORMULA_ERROR_CELL", "ERROR")
+    assert finding.cell_ref == "Sheet1!B1"
+    assert "'#DIV/0!' when Sheet1!A1 changes from 10.0 to 11.0" in finding.message
+    assert finding.details == {
+        "evaluated_value": "#DIV/0!",
+        "baseline_value": 20.0,
+        "perturbation_ref": "Sheet1!A1",
+        "old_input": 10.0,
+        "new_input": 11.0,
+        "formula": "IF(A1=10, 20, 1/0)",
+    }
+    assert report.passed is False
+    assert report.mutation_outcomes[0].changed_outputs == ("Sheet1!B1",)
+    assert report.mutation_outcomes[0].output_values == {"Sheet1!B1": "#DIV/0!"}
+
+
+def test_mutation_errors_deduplicate_per_output_and_error(tmp_path: Path) -> None:
+    formula = "IF(A1=10, 20, IF(A1<0, SQRT(A1), 1/0))"
+    same = _audit_output(tmp_path, formula, 20.0, values=tuple(float(v) for v in range(11, 21)))
+    assert len(same.mutation_outcomes) == 10
+    assert [f.kind for f in same.findings] == ["FORMULA_ERROR_CELL"]
+    assert same.findings[0].details["new_input"] == 11.0
+
+    mixed = _audit_output(tmp_path, formula, 20.0, values=(11.0, -1.0, 12.0, -2.0))
+    assert [f.details["evaluated_value"] for f in mixed.findings] == ["#DIV/0!", "#NUM!"]
+
+
+def test_mutation_error_is_reported_for_an_otherwise_sensitive_output(tmp_path: Path) -> None:
+    report = _audit_output(tmp_path, "100/A1", 10.0, values=(20.0, 0.0))
+    assert [f.kind for f in report.findings] == ["FORMULA_ERROR_CELL"]
+    assert report.passed is False
+    assert _audit_output(tmp_path, "100/A1", 10.0, values=(20.0,)).findings == ()
+
+
+def test_baseline_error_output_is_not_reported_again_under_mutation(tmp_path: Path) -> None:
+    report = _audit_output(tmp_path, "IF(A1=10, 1/0, SQRT(-1))", "#DIV/0!")
+    assert [f.kind for f in report.findings] == ["FORMULA_ERROR_CELL"]
+    assert "stores an error value" in report.findings[0].message
+
+
+def test_unsupported_function_is_inconclusive_not_insensitive(tmp_path: Path) -> None:
+    # The cached value is wrong on purpose: no cache verdict is possible either.
+    report = _audit_output(tmp_path, "SUMSQ(A1, A2)", 999.0)
+    (finding,) = report.findings
+    assert (finding.kind, finding.severity) == ("UNEVALUABLE_FORMULA", "WARNING")
+    assert finding.cell_ref == "Sheet1!B1"
+    assert finding.message == (
+        "Builtin evaluator could not evaluate formula in Sheet1!B1 ('SUMSQ(A1, A2)'); sensitivity "
+        "and cache checks on dependent outputs are inconclusive without LibreOffice."
+    )
+    assert finding.details == {"formula": "SUMSQ(A1, A2)", "backend": "builtin"}
+    assert report.passed is True
+
+
+def test_output_depending_on_unsupported_formula_is_inconclusive(tmp_path: Path) -> None:
+    report = _audit_output(
+        tmp_path,
+        "C1 * 2",
+        250.0,
+        extra={"C1": (125.0, "SUMSQ(A1, A2)"), "D1": (1.0, "SUMSQ(1)")},
+        inputs=("Sheet1!A1", "Sheet1!A2"),
+    )
+    assert [(f.kind, f.cell_ref) for f in report.findings] == [
+        ("UNEVALUABLE_FORMULA", "Sheet1!B1"),
+        ("UNEVALUABLE_FORMULA", "Sheet1!C1"),
+        ("UNEVALUABLE_FORMULA", "Sheet1!D1"),
+    ]
+
+
+def test_formula_unevaluable_only_under_mutation(tmp_path: Path) -> None:
+    formula = "IF(A1=10, 5 + 0*A2, SUMSQ(A1))"
+    report = _audit_output(tmp_path, formula, 5.0, values=(11.0, 12.0))
+    assert [f.kind for f in report.findings] == ["UNEVALUABLE_FORMULA"]
+
+    # A2 is evaluable and leaves the output unchanged; only that probe supports the claim.
+    partial = _audit_output(tmp_path, formula, 5.0, inputs=("Sheet1!A1", "Sheet1!A2"))
+    assert [f.kind for f in partial.findings] == ["UNEVALUABLE_FORMULA", "INSENSITIVE_OUTPUT"]
+    assert "all 1 evaluable input perturbation(s)" in partial.findings[1].message
+    assert partial.findings[1].details["tested_perturbations"] == ["Sheet1!A2"]
+    assert partial.findings[1].details["inconclusive_perturbations"] == ["Sheet1!A1"]
+
+
+def test_volatile_and_cyclic_formulas_are_not_reported_as_unevaluable(tmp_path: Path) -> None:
+    report = _audit_output(
+        tmp_path,
+        "A1 + RAND()",
+        10.5,
+        extra={"C1": (1.0, "D1"), "D1": (1.0, "C1")},
+    )
+    assert [f.kind for f in report.findings] == ["CIRCULAR_DEPENDENCY", "VOLATILE_FORMULA"]
+    assert report.passed is False
+
+
+def test_constant_and_sensitive_outputs_keep_their_verdicts(tmp_path: Path) -> None:
+    constant = _audit_output(tmp_path, "A1*0 + 7", 7.0, values=(11.0, 12.0))
+    (finding,) = constant.findings
+    assert finding.kind == "INSENSITIVE_OUTPUT"
+    assert finding.message == (
+        "Graded output Sheet1!B1 remained invariant across all 2 input perturbation(s)."
+    )
+    assert finding.details == {
+        "baseline_value": 7.0,
+        "tested_perturbations": ["Sheet1!A1", "Sheet1!A1"],
+        "statically_coupled": True,
+    }
+    assert _audit_output(tmp_path, "A1 + A2", 15.0).findings == ()
+
+
+def test_mutation_to_error_with_libreoffice_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wb_path = build_minimal_xlsx(
+        tmp_path / "lo.xlsx",
+        {"Sheet1": {"A1": (10.0, None), "B1": (20.0, "IF(A1=10, 20, 1/0)")}},
+    )
+
+    def fake_recalc(
+        *, perturbations: tuple[InputPerturbation, ...], **_: object
+    ) -> tuple[dict[str, CellValue], None]:
+        if perturbations:
+            return {"Sheet1!A1": perturbations[0].new_value, "Sheet1!B1": "#DIV/0!"}, None
+        return {"Sheet1!A1": 10.0, "Sheet1!B1": 20.0}, None
+
+    monkeypatch.setattr(xlsx_audit, "_recalculate_with_libreoffice", fake_recalc)
+    report = audit_workbook(
+        wb_path,
+        graded_outputs=("Sheet1!B1",),
+        mutable_inputs=("Sheet1!A1",),
+        backend="libreoffice",
+        soffice_path=str(wb_path),
+    )
+    assert report.recalc_backend_used == "libreoffice"
+    assert [f.kind for f in report.findings] == ["FORMULA_ERROR_CELL"]
+    assert report.passed is False

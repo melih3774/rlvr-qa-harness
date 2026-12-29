@@ -6,7 +6,8 @@ spots, unexercised dead criteria, duplicate failure signatures, double-charging 
 cross-artifact desynchronization, dependency cycles, contradictory loss bounds, and umbrella
 criteria that restate the union of narrower ones.
 
-Score and loss thresholds are compared as exact ``Fraction`` values; report fields stay ``float``.
+Weights, loss bounds, and thresholds are compared as exact ``Fraction`` values, including
+``Decimal`` and ``Fraction`` inputs beyond float precision; report fields stay ``float``.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from typing import Any, Literal, TypeVar
@@ -53,18 +54,50 @@ RubricIssueKind = Literal[
     "UNDERPENALIZED_SLIP",
     "CONTRADICTORY_LOSS_BOUNDS",
     "UMBRELLA_OVERLAP",
+    "EMPTY_SLIP_MATRIX",
 ]
 
+_Number = int | float | Decimal | Fraction
 
-@dataclass(frozen=True, slots=True)
+
+@dataclass(frozen=True, slots=True, init=False)
 class CriterionSpec:
-    """Metadata and scoring weight for an atomic rubric criterion."""
+    """Metadata and scoring weight for an atomic rubric criterion.
+
+    ``weight`` accepts ``Decimal`` and ``Fraction`` and reads back as ``float``. Audits use the
+    exact value. ``to_dict`` and ``dataclasses.replace`` copy the public ``float``; to keep
+    precision through ``replace``, pass the exact ``weight`` again.
+    """
 
     id: str
     weight: float
     description: str = ""
     artifact: str = "primary"
     depends_on: tuple[str, ...] = ()
+    # Exact weight, or None when it is non-finite.
+    _exact_weight: Fraction | None = field(init=False, repr=False, compare=False, hash=False)
+
+    # Written out so type checkers accept exact numbers while the attribute reads as float.
+    def __init__(
+        self,
+        id: str,
+        weight: _Number,
+        description: str = "",
+        artifact: str = "primary",
+        depends_on: tuple[str, ...] = (),
+    ) -> None:
+        object.__setattr__(self, "id", id)
+        object.__setattr__(self, "weight", weight)
+        object.__setattr__(self, "description", description)
+        object.__setattr__(self, "artifact", artifact)
+        object.__setattr__(self, "depends_on", depends_on)
+        self.__post_init__()
+
+    def __post_init__(self) -> None:
+        weight = _check_number(self.weight, "CriterionSpec.weight")
+        object.__setattr__(self, "_exact_weight", _exact(weight))
+        object.__setattr__(self, "weight", _as_float(weight))
+        _reject_duplicate_ids(self.depends_on, f"CriterionSpec {self.id!r} depends_on")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,16 +115,19 @@ class CriterionSpec:
             raise ValueError("CriterionSpec.depends_on must be a sequence of criterion IDs")
         return cls(
             id=_req_str(data.get("id"), "CriterionSpec.id"),
-            weight=_req_number(data.get("weight"), "CriterionSpec.weight"),
+            weight=_check_number(data.get("weight"), "CriterionSpec.weight"),
             description=str(data.get("description", "")),
             artifact=str(data.get("artifact", "primary")),
             depends_on=tuple(_req_str(item, "CriterionSpec.depends_on[]") for item in raw_deps),
         )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class SlipCase:
-    """Single-fault perturbation case used to probe rubric sensitivity and isolation."""
+    """Single-fault perturbation case used to probe rubric sensitivity and isolation.
+
+    Loss bounds follow the same exact-input, ``float``-attribute rule as ``CriterionSpec.weight``.
+    """
 
     id: str
     description: str = ""
@@ -99,6 +135,36 @@ class SlipCase:
     max_expected_point_loss: float | None = None
     mutated_artifacts: tuple[str, ...] = ()
     min_expected_point_loss: float | None = None
+    # Exact bounds, or None when the bound is absent or non-finite.
+    _exact_min_loss: Fraction | None = field(init=False, repr=False, compare=False, hash=False)
+    _exact_max_loss: Fraction | None = field(init=False, repr=False, compare=False, hash=False)
+
+    def __init__(
+        self,
+        id: str,
+        description: str = "",
+        root_criteria: tuple[str, ...] = (),
+        max_expected_point_loss: _Number | None = None,
+        mutated_artifacts: tuple[str, ...] = (),
+        min_expected_point_loss: _Number | None = None,
+    ) -> None:
+        object.__setattr__(self, "id", id)
+        object.__setattr__(self, "description", description)
+        object.__setattr__(self, "root_criteria", root_criteria)
+        object.__setattr__(self, "max_expected_point_loss", max_expected_point_loss)
+        object.__setattr__(self, "mutated_artifacts", mutated_artifacts)
+        object.__setattr__(self, "min_expected_point_loss", min_expected_point_loss)
+        self.__post_init__()
+
+    def __post_init__(self) -> None:
+        for name, exact_name in (
+            ("min_expected_point_loss", "_exact_min_loss"),
+            ("max_expected_point_loss", "_exact_max_loss"),
+        ):
+            bound = _opt_number(getattr(self, name), f"SlipCase.{name}")
+            object.__setattr__(self, exact_name, _exact(bound))
+            object.__setattr__(self, name, None if bound is None else _as_float(bound))
+        _reject_duplicate_ids(self.root_criteria, f"SlipCase {self.id!r} root_criteria")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -216,27 +282,32 @@ def audit_fault_matrix(
     *,
     slips: Sequence[SlipCase] = (),
     noop_verdicts: Mapping[str, bool] | None = None,
-    max_noop_ratio: float = 0.20,
-    max_cascade_multiplier: float = 2.0,
+    max_noop_ratio: float | Decimal | Fraction = 0.20,
+    max_cascade_multiplier: float | Decimal | Fraction = 2.0,
     max_unscoped_failures: int = 2,
     ignore_rules: Sequence[str] = (),
 ) -> RubricAuditReport:
     """Audit a weighted rubric against golden, optional noop, and single-fault slip verdicts.
 
     Findings come in a fixed order: ``INVALID_WEIGHT``, ``DEPENDENCY_CYCLE``, ``GOLDEN_FAIL``,
-    ``NOOP_INFLATION``, invalid per-slip loss bounds, per-slip findings in slip order
+    ``NOOP_INFLATION``, ``EMPTY_SLIP_MATRIX``, invalid per-slip loss bounds, per-slip findings
+    in slip order
     (``BLIND_SPOT`` alone, or ``ROOT_CRITERION_UNTRIGGERED``, ``UNDERPENALIZED_SLIP``,
     ``CASCADE_DOUBLE_CHARGE``, ``ARTIFACT_DESYNC``), pairwise loss-bound contradictions,
     ``DEAD_CRITERION``, ``DUPLICATE_CRITERION``/``IMPLIED_CRITERION``, ``UMBRELLA_OVERLAP``.
 
     When the golden reference fails, every finding derived from the slip matrix is withheld,
     because slip verdicts mean nothing against a broken baseline. Scores and rank are still
-    reported. ``ignore_rules`` drops finding kinds from the final report.
+    reported. ``ignore_rules`` drops finding kinds from the final report. Every ``SlipCase``
+    needs a row in ``slip_verdicts``.
     """
     if not criteria:
         raise ValueError("criteria sequence must be non-empty")
     _check_number(max_noop_ratio, "max_noop_ratio")
     _check_number(max_cascade_multiplier, "max_cascade_multiplier")
+    # Fraction supports format specs such as ".1%" only from Python 3.12.
+    noop_limit = _as_float(max_noop_ratio)
+    cascade_limit = _as_float(max_cascade_multiplier)
 
     crit_by_id: dict[str, CriterionSpec] = {}
     findings: list[RubricFinding] = []
@@ -247,8 +318,7 @@ def audit_fault_matrix(
         if c.id in crit_by_id:
             raise ValueError(f"duplicate criterion ID: {c.id!r}")
         crit_by_id[c.id] = c
-        _check_number(c.weight, f"criterion {c.id!r} weight")
-        exact_weight = _exact(c.weight)
+        exact_weight = c._exact_weight
         if exact_weight is None or exact_weight <= 0:
             exact_weights[c.id] = Fraction(0)
             findings.append(
@@ -324,7 +394,7 @@ def audit_fault_matrix(
         noop_score = _as_float(noop_exact)
         noop_ratio_exact = noop_exact / total_exact if total_exact > 0 else Fraction(0)
         noop_ratio = _as_float(noop_ratio_exact)
-        if _exceeds(noop_ratio_exact, max_noop_ratio):
+        if _exceeds(noop_ratio_exact, _exact(max_noop_ratio), noop_limit):
             findings.append(
                 RubricFinding(
                     kind="NOOP_INFLATION",
@@ -332,7 +402,7 @@ def audit_fault_matrix(
                     subject="noop",
                     message=(
                         f"Noop baseline earns {noop_score:.2f}/{total_weight:.2f} "
-                        f"({noop_ratio:.1%}), exceeding max_noop_ratio={max_noop_ratio:.1%}."
+                        f"({noop_ratio:.1%}), exceeding max_noop_ratio={noop_limit:.1%}."
                     ),
                     details={
                         "noop_score": noop_score,
@@ -350,18 +420,28 @@ def audit_fault_matrix(
         for rc in sc.root_criteria:
             if rc not in crit_by_id:
                 raise ValueError(f"SlipCase {sc.id!r} references unknown root criterion {rc!r}")
-        for bound_name, bound in (
-            ("min_expected_point_loss", sc.min_expected_point_loss),
-            ("max_expected_point_loss", sc.max_expected_point_loss),
-        ):
-            if bound is not None:
-                _check_number(bound, f"SlipCase {sc.id!r} {bound_name}")
+        if sc.id not in slip_verdicts:
+            raise ValueError(f"SlipCase {sc.id!r} is missing from slip_verdicts")
         slip_meta_map[sc.id] = sc
 
-    ordered_slip_ids: list[str] = [sc.id for sc in slips if sc.id in slip_verdicts]
+    ordered_slip_ids: list[str] = list(slip_meta_map)
     for sid in slip_verdicts:
         if sid not in slip_meta_map:
             ordered_slip_ids.append(sid)
+
+    if not ordered_slip_ids and not golden_failed:
+        findings.append(
+            RubricFinding(
+                kind="EMPTY_SLIP_MATRIX",
+                severity="WARNING",
+                subject="slip_verdicts",
+                message=(
+                    "No slip verdicts were supplied; fault sensitivity and criterion "
+                    "independence were not exercised."
+                ),
+                details={},
+            )
+        )
 
     consistent_bounds: list[SlipCase] = []
     if not golden_failed:
@@ -370,7 +450,7 @@ def audit_fault_matrix(
             bound_finding = _loss_bound_finding(sc, loss_cap)
             if bound_finding is not None:
                 findings.append(bound_finding)
-            elif sc.id in slip_verdicts:
+            else:
                 consistent_bounds.append(sc)
 
     # 3. Evaluate slip matrix, blind spots, double-charging cascades, and artifact desync
@@ -455,7 +535,7 @@ def audit_fault_matrix(
                     )
                 )
 
-            min_loss_exact = _exact(sc_meta.min_expected_point_loss)
+            min_loss_exact = sc_meta._exact_min_loss
             if (
                 sc_meta.min_expected_point_loss is not None
                 and min_loss_exact is not None
@@ -481,7 +561,7 @@ def audit_fault_matrix(
                 )
 
             if sc_meta.max_expected_point_loss is not None and _exceeds(
-                loss_exact, sc_meta.max_expected_point_loss
+                loss_exact, sc_meta._exact_max_loss, sc_meta.max_expected_point_loss
             ):
                 findings.append(
                     RubricFinding(
@@ -508,7 +588,12 @@ def audit_fault_matrix(
                 if (
                     root_exact > 0
                     and unscoped
-                    and _exceeds(loss_exact, max_cascade_multiplier, scale=root_exact)
+                    and _exceeds(
+                        loss_exact,
+                        _exact(max_cascade_multiplier),
+                        cascade_limit,
+                        scale=root_exact,
+                    )
                 ):
                     findings.append(
                         RubricFinding(
@@ -519,7 +604,7 @@ def audit_fault_matrix(
                                 f"Slip {sid!r} targeting {list(sc_meta.root_criteria)} "
                                 f"({root_weight:.2f} pts) cascaded into {unscoped} for "
                                 f"{loss:.2f} pts ({loss / root_weight:.2f}x > "
-                                f"{max_cascade_multiplier:.2f}x)."
+                                f"{cascade_limit:.2f}x)."
                             ),
                             details={
                                 "root_criteria": list(sc_meta.root_criteria),
@@ -644,7 +729,7 @@ def audit_fault_matrix(
                             details={
                                 "criteria": [ca.id, cb.id],
                                 "shared_slips": sorted(sig_a),
-                                "combined_weight": _combined_weight(ca.weight, cb.weight),
+                                "combined_weight": _combined_weight(ca, cb),
                             },
                         )
                     )
@@ -711,8 +796,8 @@ def evaluate_callable_rubric(
     *,
     slips: Sequence[SlipCase] = (),
     noop_candidate: T | None = None,
-    max_noop_ratio: float = 0.20,
-    max_cascade_multiplier: float = 2.0,
+    max_noop_ratio: float | Decimal | Fraction = 0.20,
+    max_cascade_multiplier: float | Decimal | Fraction = 2.0,
     max_unscoped_failures: int = 2,
     ignore_rules: Sequence[str] = (),
 ) -> RubricAuditReport:
@@ -777,7 +862,10 @@ def load_rubric_matrix_spec(
     raw_criteria = data.get("criteria")
     if isinstance(raw_criteria, (str, bytes)) or not isinstance(raw_criteria, Sequence):
         raise ValueError("matrix spec 'criteria' must be a list of criterion objects")
-    criteria = tuple(CriterionSpec.from_dict(item) for item in raw_criteria)
+    criteria = tuple(
+        CriterionSpec.from_dict(_req_object(item, f"criteria[{idx}]"))
+        for idx, item in enumerate(raw_criteria)
+    )
 
     raw_golden = data.get("golden")
     if not isinstance(raw_golden, Mapping):
@@ -787,7 +875,10 @@ def load_rubric_matrix_spec(
     raw_slips_meta = data.get("slips", ())
     if isinstance(raw_slips_meta, (str, bytes)) or not isinstance(raw_slips_meta, Sequence):
         raise ValueError("matrix spec 'slips' must be a list of SlipCase objects")
-    slips = tuple(SlipCase.from_dict(item) for item in raw_slips_meta)
+    slips = tuple(
+        SlipCase.from_dict(_req_object(item, f"slips[{idx}]"))
+        for idx, item in enumerate(raw_slips_meta)
+    )
 
     raw_matrix = data.get("slip_verdicts")
     if not isinstance(raw_matrix, Mapping):
@@ -857,8 +948,8 @@ def _dependency_ancestors(cid: str, crit_by_id: Mapping[str, CriterionSpec]) -> 
 def _loss_bound_finding(sc: SlipCase, loss_cap: Fraction | None) -> RubricFinding | None:
     """Report loss bounds no slip could satisfy; ``loss_cap`` is the total weight if usable."""
     reasons: list[str] = []
-    lower = _exact(sc.min_expected_point_loss)
-    upper = _exact(sc.max_expected_point_loss)
+    lower = sc._exact_min_loss
+    upper = sc._exact_max_loss
     details: dict[str, Any] = {
         "slip_id": sc.id,
         "min_expected_point_loss": None,
@@ -910,17 +1001,13 @@ def _pairwise_bound_findings(
         sc.id: sum(1 << idx for idx, sig in enumerate(fail_signatures.values()) if sc.id in sig)
         for sc in slips
     }
-    bounds = {
-        sc.id: (_exact(sc.min_expected_point_loss), _exact(sc.max_expected_point_loss))
-        for sc in slips
-    }
     findings: list[RubricFinding] = []
     for idx, first in enumerate(slips):
         for second in slips[idx + 1 :]:
             # Each slip satisfies min <= max, so at most one orientation can contradict.
             for sa, sb in ((first, second), (second, first)):
-                lower = bounds[sa.id][0]
-                upper = bounds[sb.id][1]
+                lower = sa._exact_min_loss
+                upper = sb._exact_max_loss
                 if lower is None or upper is None or lower <= upper:
                     continue
                 if masks[sa.id] & masks[sb.id] != masks[sa.id]:
@@ -1072,21 +1159,31 @@ def _req_bool(val: object, label: str) -> bool:
     return val
 
 
-def _check_number(val: object, label: str) -> int | float | Decimal:
-    if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
+def _req_object(item: object, label: str) -> Mapping[str, Any]:
+    if not isinstance(item, Mapping):
+        raise ValueError(f"matrix spec '{label}' must be an object, got {type(item).__name__}")
+    return item
+
+
+def _reject_duplicate_ids(ids: Sequence[str], label: str) -> None:
+    seen: set[str] = set()
+    for cid in ids:
+        if cid in seen:
+            raise ValueError(f"{label} contains duplicate criterion ID {cid!r}")
+        seen.add(cid)
+
+
+def _check_number(val: object, label: str) -> _Number:
+    if isinstance(val, bool) or not isinstance(val, (int, float, Decimal, Fraction)):
         raise ValueError(f"{label} must be an int or float, got {type(val).__name__}")
     return val
 
 
-def _req_number(val: object, label: str) -> float:
-    return _as_float(_check_number(val, label))
+def _opt_number(val: object, label: str) -> _Number | None:
+    return None if val is None else _check_number(val, label)
 
 
-def _opt_number(val: object, label: str) -> float | None:
-    return None if val is None else _req_number(val, label)
-
-
-def _as_float(val: int | float | Decimal | Fraction) -> float:
+def _as_float(val: _Number) -> float:
     """Convert to ``float``, mapping out-of-range magnitudes to infinity and sNaN to NaN."""
     try:
         return float(val)
@@ -1096,8 +1193,8 @@ def _as_float(val: int | float | Decimal | Fraction) -> float:
         return math.nan
 
 
-def _exact(val: int | float | Decimal | None) -> Fraction | None:
-    """Return the exact decimal value, or ``None`` when absent or outside the float range.
+def _exact(val: _Number | None) -> Fraction | None:
+    """Return the exact rational value, or ``None`` when absent or outside the float range.
 
     ``str`` of a float is its shortest round-trip decimal, so ``0.1`` maps to exactly ``1/10``.
     Checking the float range first also keeps a ``Decimal`` such as ``1e-999999999`` from
@@ -1114,27 +1211,23 @@ def _exact(val: int | float | Decimal | None) -> Fraction | None:
 
 
 def _exceeds(
-    value: Fraction, limit: int | float | Decimal, *, scale: Fraction | None = None
+    value: Fraction, exact_limit: Fraction | None, limit: float, *, scale: Fraction | None = None
 ) -> bool:
-    """Compare ``value > limit * scale`` exactly; an infinite or NaN limit follows IEEE rules."""
-    exact_limit = _exact(limit)
+    """Compare ``value > exact_limit * scale``; ``limit`` decides when it is infinite or NaN."""
     if exact_limit is None:
-        return _as_float(limit) == -math.inf
+        return limit == -math.inf
     return value > (exact_limit if scale is None else exact_limit * scale)
 
 
-def _json_number(val: int | float | Decimal) -> int | float | str:
-    """Return a strict-JSON value: non-finite numbers become strings, ``Decimal`` a float."""
-    approx = _as_float(val)
-    if not math.isfinite(approx):
-        return str(val)
-    return val if isinstance(val, int) else approx
+def _json_number(val: float) -> float | str:
+    """Return a strict-JSON value: non-finite numbers become strings."""
+    return val if math.isfinite(val) else str(val)
 
 
-def _combined_weight(a: float, b: float) -> int | float | str:
-    exact_a, exact_b = _exact(a), _exact(b)
+def _combined_weight(a: CriterionSpec, b: CriterionSpec) -> float | str:
+    exact_a, exact_b = a._exact_weight, b._exact_weight
     if exact_a is None or exact_b is None:
-        return _json_number(_as_float(a) + _as_float(b))
+        return _json_number(a.weight + b.weight)
     return _json_number(_as_float(exact_a + exact_b))
 
 
